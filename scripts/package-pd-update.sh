@@ -12,7 +12,11 @@ URL=$5
 ARCH=${6:-x86_64}
 case "$ARCH" in x86_64|arm64) ;; *) echo "invalid architecture: $ARCH" >&2; exit 1 ;; esac
 case "$BUILD" in ""|*[!A-Za-z0-9._-]*) echo "invalid build identifier" >&2; exit 1 ;; esac
-case "$URL" in "https://github.com/Lord-Grumpypants/PureDarwin/releases/download/"*/"update-$ARCH.tar.xz") ;; *) echo "invalid GitHub Release asset URL for $ARCH" >&2; exit 1 ;; esac
+case "$ARCH:$URL" in
+  "x86_64:https://github.com/Lord-Grumpypants/PureDarwin/releases/download/"*/"update.tar.xz") ;;
+  "arm64:https://github.com/Lord-Grumpypants/PureDarwin/releases/download/"*/"update-arm64.tar.xz") ;;
+  *) echo "invalid GitHub Release asset URL for $ARCH" >&2; exit 1 ;;
+esac
 OUT=${PD_UPDATE_OUT:-"$PWD/pd-update-release"}
 mkdir -p "$OUT"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pd-update.XXXXXX")
@@ -70,16 +74,22 @@ xz -T0 -9e -c "$TMP/update.tar" > "$TMP/update.tar.xz"
 HASH=$(shasum -a 256 "$TMP/update.tar.xz" | awk '{print $1}')
 SIZE=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$TMP/update.tar.xz")
 {
-  printf 'PDUPDATE2\n'
-  printf 'version=%s\n' "$VERSION"
-  printf 'arch=%s\n' "$ARCH"
+  if [ "$ARCH" = arm64 ]; then
+    printf 'PDUPDATE2\n'
+    printf 'version=%s\n' "$VERSION"
+    printf 'arch=%s\n' "$ARCH"
+  else
+    # Keep the original x86_64 format so already-installed x86_64 systems can update.
+    printf 'PDUPDATE1\n'
+    printf 'version=%s\n' "$VERSION"
+  fi
   printf 'build=%s\n' "$BUILD"
   printf 'sha256=%s\n' "$HASH"
   printf 'size=%s\n' "$SIZE"
   printf 'url=%s\n' "$URL"
 } > "$TMP/manifest"
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$TMP/manifest" -out "$TMP/manifest.sig"
-cp "$TMP/update.tar.xz" "$OUT/update.tar.xz"
+if [ "$ARCH" = arm64 ]; then cp "$TMP/update.tar.xz" "$OUT/update-arm64.tar.xz"; else cp "$TMP/update.tar.xz" "$OUT/update.tar.xz"; fi
 cp "$TMP/manifest" "$OUT/manifest"
 cp "$TMP/manifest.sig" "$OUT/manifest.sig"
 echo "Created signed update in $OUT"
