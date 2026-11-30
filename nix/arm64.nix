@@ -780,6 +780,53 @@ let
     xkbcommon = xkbcommonArm64NoxBuild;
     src = ../src/ThirdParty/neuswc;
   };
+  # QEMU virt compositor: generic ARM64 Mesa, with CPU compositing as the safe fallback.
+  neuswcVirtArm64Build = mkArm64Build ./pkgs/wayland/neuswc.nix {
+    pdwmSource = ../src/Userspace/pdwm/pdwm.c;
+    corefoundation = coreFoundationArm64Build;
+    fontconfig = fontconfigArm64Build;
+    freetype = freetype2Arm64Build;
+    iokit = iokitArm64Build;
+    neuwld = neuwldVirtArm64Build;
+    mesaNox = mesaVirtArm64Build;
+    pdsurface = pdsurfaceArm64Build;
+    pixman = xvfbPixmanArm64Build;
+    wayland = waylandArm64Build;
+    waylandProtocols = waylandProtocolsBuild;
+    waylandScanner = waylandScannerBuild;
+    xkbcommon = xkbcommonArm64NoxBuild;
+    src = ../src/ThirdParty/neuswc;
+  };
+  argonVirtArm64Bundle = pkgs.runCommand "puredarwin-argon-virt-arm64" { } ''
+    mkdir -p $out/bin $out/usr/bin $out/usr/lib/pd-virt-mesa $out/etc
+    cp ${neuswcVirtArm64Build}/bin/neuswc $out/bin/
+    cp ${neuswcVirtArm64Build}/bin/swcsnap $out/usr/bin/
+    cp -P ${waylandArm64Build}/lib/*.dylib $out/usr/lib/
+    cp -L ${fontconfigArm64Build}/usr/lib/*.dylib ${freetype2Arm64Build}/usr/lib/*.dylib $out/usr/lib/
+    cp -rP --no-preserve=mode ${mesaVirtArm64Build}/usr/lib/. $out/usr/lib/pd-virt-mesa/
+    rm -rf $out/usr/lib/pd-virt-mesa/pkgconfig
+    cp -r ${fontconfigArm64Build}/etc/fonts $out/etc/
+    for d in ${xkeyboardConfigArm64Build} ${xvfbFontsArm64Build} ${localeDataBuild}; do
+      cp -rn --no-preserve=mode $d/. $out/
+    done
+    mkdir -p $out/usr/lib/argon
+    cp ${footArm64Build}/bin/foot $out/usr/bin/
+    cp -r --no-preserve=mode ${footArm64Build}/share/foot $out/usr/share/
+    mkdir -p $out/etc/xdg/foot
+    printf '[main]\nfont=DejaVu Sans Mono:size=9\ninitial-window-size-chars=60x16\n' > $out/etc/xdg/foot/foot.ini
+    cp -L ${fcftArm64Build}/usr/lib/libfcft.4.dylib ${pdEpollShimArm64Build}/usr/lib/libepoll-shim.dylib $out/usr/lib/argon/
+    cp -L $(find ${libutf8procArm64Build} -name libutf8proc.dylib | head -n 1) $out/usr/lib/argon/
+    for t in foot foot-direct xterm xterm-256color vt100 dumb linux; do
+      src=$(find ${pkgs.ncurses}/share/terminfo -name "$t" | head -n 1)
+      [ -n "$src" ] || continue
+      c=$(printf %s "$t" | cut -c1)
+      h=$(printf %s "$c" | od -An -tx1 | tr -d ' ')
+      mkdir -p $out/usr/share/terminfo/$c $out/usr/share/terminfo/$h
+      cp $src $out/usr/share/terminfo/$c/$t
+      cp $src $out/usr/share/terminfo/$h/$t
+    done
+    rm -rf $out/nix-support $out/include $out/lib/pkgconfig
+  '';
   # gallium nouveau (nvc0) on PDDRMnouveau through /dev/dri, for the jetson tx1's gm20b
   libdrmNouveauArm64Build = libdrmArm64Build.override { amdgpu = true; nouveau = true; };
   mesaNouveauArm64Build = mesaArm64Build.override {
