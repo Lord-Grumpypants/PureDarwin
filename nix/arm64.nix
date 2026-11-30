@@ -553,19 +553,6 @@ let
   gluVirtArm64Build = gluArm64Build.override { mesa = mesaVirtArm64Build; };
   onyx2dArm64Build = pdArm64.onyx2d;
   coregraphicsArm64Build = pdArm64.coregraphics;
-  coretextArm64Build = mkArm64Build ./pkgs/apple/coretext.nix {
-    libobjc = libobjcArm64Build;
-    corefoundation = coreFoundationArm64Build;
-    foundation = foundationArm64Build;
-    onyx2d = onyx2dArm64Build;
-    coregraphics = coregraphicsArm64Build;
-    freetype = freetype2Arm64Build;
-    fontconfig = fontconfigArm64Build;
-    harfbuzz = harfbuzzArm64NoxBuild;
-    fribidi = fribidiArm64Build;
-    icu = icuCoreArm64Build;
-    src = ../src/Frameworks/CoreText;
-  };
   corevideoVirtArm64Build = mkArm64Build ./pkgs/apple/corevideo.nix {
     libobjc = libobjcArm64Build;
     corefoundation = coreFoundationArm64Build;
