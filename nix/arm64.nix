@@ -543,6 +543,162 @@ let
     mesa = mesaMsmArm64Build;
   };
 
+  # generic ARM64 QEMU virt desktop: no board-specific DRM driver required
+  libdrmDriArm64Build = libdrmArm64Build.override { amdgpu = true; };
+  mesaVirtArm64Build = mesaArm64Build.override {
+    withMsmDrm = true;
+    withX11 = false;
+    libdrmAmdgpu = libdrmDriArm64Build;
+  };
+  pdgltriVirtArm64Build = mkArm64Build ./pkgs/gpu/pdgltri.nix { mesa = mesaVirtArm64Build; };
+  # generic ARM64 Argon compositor for QEMU virt
+  neuwldVirtArm64Build = mkArm64Build ./pkgs/wayland/neuwld.nix {
+    fontconfig = fontconfigArm64Build;
+    freetype = freetype2Arm64Build;
+    pixman = xvfbPixmanArm64Build;
+    mesaNox = mesaVirtArm64Build;
+    src = ../src/ThirdParty/neuwld;
+  };
+  # generic ARM64 Argon desktop for QEMU virt
+  iosurfaceArm64Build = pdArm64.iosurface;
+  gluVirtArm64Build = gluArm64Build.override { mesa = mesaVirtArm64Build; };
+  onyx2dArm64Build = pdArm64.onyx2d;
+  coregraphicsArm64Build = pdArm64.coregraphics;
+  coretextArm64Build = mkArm64Build ./pkgs/apple/coretext.nix {
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    onyx2d = onyx2dArm64Build;
+    coregraphics = coregraphicsArm64Build;
+    freetype = freetype2Arm64Build;
+    fontconfig = fontconfigArm64Build;
+    harfbuzz = harfbuzzArm64NoxBuild;
+    fribidi = fribidiArm64Build;
+    icu = icuCoreArm64Build;
+    src = ../src/Frameworks/CoreText;
+  };
+  corevideoVirtArm64Build = mkArm64Build ./pkgs/apple/corevideo.nix {
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    openglFramework = openglFrameworkArm64NoxBuild;
+    mesa = mesaVirtArm64Build;
+    glu = gluVirtArm64Build;
+    iosurface = iosurfaceArm64Build;
+    coregraphics = coregraphicsArm64Build;
+    src = ../src/Frameworks/CoreVideo;
+  };
+  quartzcoreVirtArm64Build = mkArm64Build ./pkgs/apple/quartzcore.nix {
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    onyx2d = onyx2dArm64Build;
+    coregraphics = coregraphicsArm64Build;
+    coretext = coretextArm64Build;
+    openglFramework = openglFrameworkArm64NoxBuild;
+    corevideo = corevideoVirtArm64Build;
+    applicationservices = applicationservicesBuild;
+    mesa = mesaVirtArm64Build;
+    glu = gluVirtArm64Build;
+    src = ../src/Frameworks/QuartzCore;
+  };
+  windowserverArm64Build = pdArm64.windowserver;
+  appkitVirtArm64Build = mkArm64Build ./pkgs/apple/appkit.nix {
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    onyx2d = onyx2dArm64Build;
+    coregraphics = coregraphicsArm64Build;
+    coretext = coretextArm64Build;
+    quartzcore = quartzcoreVirtArm64Build;
+    applicationservices = applicationservicesBuild;
+    coreservices = coreServicesArm64Build;
+    carbon = carbonArm64Build;
+    openglFramework = openglFrameworkArm64NoxBuild;
+    windowserver = windowserverArm64Build;
+    freetype2 = freetype2Arm64Build;
+    fontconfig = fontconfigArm64Build;
+    mesa = mesaVirtArm64Build;
+    glu = gluVirtArm64Build;
+    src = ../src/Frameworks/AppKit;
+  };
+  coredataArm64Build = pdArm64.coredata;
+  cocoaVirtArm64Build = mkArm64Build ./pkgs/apple/cocoa.nix {
+    foundation = foundationArm64Build;
+    appkit = appkitVirtArm64Build;
+    coredata = coredataArm64Build;
+    src = ../src/Frameworks/Cocoa;
+  };
+  carbonArm64Build = pdArm64.carbon;
+  pddecorVirtArm64Build = mkArm64Build ./pkgs/apps/pddecor.nix ({
+    iokit = iokitArm64Build;
+    wayland = waylandArm64Build;
+    waylandScanner = pkgs.wayland-scanner;
+    src = ../src/Userspace/pddecor;
+    protocol = ../src/ThirdParty/neuswc/protocol/pd-decoration-v1.xml;
+  } // argonAppDepsVirt);
+  dockVirtArm64Build = mkArm64Build ./pkgs/apps/dock.nix ({
+    librsvg = pkgs.librsvg;
+    libjpeg = pkgs.libjpeg;
+    src = ../src/Userspace/Dock;
+  } // argonAppDepsVirt);
+  # CoreAudio and AudioToolbox, the menubar's volume control links them
+  audiotoolboxArm64Build = pdArm64.audiotoolbox;
+  menubarVirtArm64Build = mkArm64Build ./pkgs/apps/menubar.nix ({
+    librsvg = pkgs.librsvg;
+    iokit = iokitArm64Build;
+    audiotoolbox = audiotoolboxArm64Build;
+    src = ../src/Userspace/MenuBar;
+  } // argonAppDepsVirt);
+  terminalVirtArm64Build = mkArm64Build ./pkgs/apps/terminal.nix ({
+    src = ../src/Userspace/Terminal;
+  } // argonAppDepsVirt);
+  finderVirtArm64Build = mkArm64Build ./pkgs/apps/finder.nix ({
+    librsvg = pkgs.librsvg;
+    src = ../src/Userspace/Finder;
+  } // argonAppDepsVirt);
+  calculatorVirtArm64Build = mkArm64Build ./pkgs/apps/calculator.nix ({
+    iokit = iokitArm64Build;
+    src = ../src/Userspace/Calculator;
+  } // argonAppDepsVirt);
+  # argon's desktop for the stick, on top of argonVirtArm64Bundle and pdroot's own Foundation
+  argonDesktopVirtArm64Bundle = pkgs.runCommand "puredarwin-argon-desktop-virt-arm64" { } ''
+    mkdir -p $out
+    for d in ${onyx2dArm64Build} ${coregraphicsArm64Build} ${coretextArm64Build} \
+             ${harfbuzzArm64NoxBuild} ${fribidiArm64Build} ${libpngArm64Build} ${libjpegArm64Build} \
+             ${xvfbZlibArm64Build} ${iosurfaceArm64Build} ${gluVirtArm64Build} ${openglFrameworkArm64NoxBuild} \
+             ${corevideoVirtArm64Build} ${quartzcoreVirtArm64Build} ${windowserverArm64Build} \
+             ${coreServicesArm64Build} ${appkitVirtArm64Build} ${coredataArm64Build} ${cocoaVirtArm64Build} \
+             ${carbonArm64Build} ${pddecorVirtArm64Build} ${dockVirtArm64Build} ${menubarVirtArm64Build} \
+             ${terminalVirtArm64Build} ${finderVirtArm64Build} ${calculatorVirtArm64Build} \
+             ${systemFontsBuild} ${waylandSessionBuild}; do
+      cp -rL --no-preserve=mode $d/. $out/ 2>/dev/null || cp -rL --no-preserve=mode $d/. $out/ || true
+    done
+    # what only a build needs, and what the stick has already
+    rm -rf $out/usr/include $out/include $out/nix-support $out/usr/lib/pkgconfig $out/lib/pkgconfig $out/usr/share/man
+    find $out -name '*.a' -delete
+    find $out -path '*/Headers' -prune -exec rm -rf {} +
+    find $out -type f -path '*/bin/*' -exec chmod 755 {} +
+    find $out -type f \( -name '*.dylib' -o -path '*/MacOS/*' -o -path '*.framework/*' \) -exec chmod 755 {} + 2>/dev/null || true
+    chmod 755 $out/usr/libexec/argon-session 2>/dev/null || true
+  '';
+  # what every AppKit app above links
+  argonAppDepsVirt = {
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    appkit = appkitVirtArm64Build;
+    onyx2d = onyx2dArm64Build;
+    coretext = coretextArm64Build;
+    quartzcore = quartzcoreVirtArm64Build;
+    coregraphics = coregraphicsArm64Build;
+    applicationservices = applicationservicesBuild;
+    coreservices = coreServicesArm64Build;
+    windowserver = windowserverArm64Build;
+    openglFramework = openglFrameworkArm64NoxBuild;
+    mesa = mesaVirtArm64Build;
+  };
+
   # foot, a terminal to run in argon on the stick
   pdEpollShimArm64Build = pdArm64.epollShim;
   fcftArm64Build = mkArm64Build ./pkgs/wayland/fcft.nix {
@@ -2596,6 +2752,21 @@ in
     finderMsmArm64Build
     calculatorMsmArm64Build
     argonDesktopMsmArm64Bundle
+    neuwldVirtArm64Build
+    neuswcVirtArm64Build
+    argonVirtArm64Bundle
+    gluVirtArm64Build
+    corevideoVirtArm64Build
+    quartzcoreVirtArm64Build
+    appkitVirtArm64Build
+    cocoaVirtArm64Build
+    pddecorVirtArm64Build
+    dockVirtArm64Build
+    menubarVirtArm64Build
+    terminalVirtArm64Build
+    finderVirtArm64Build
+    calculatorVirtArm64Build
+    argonDesktopVirtArm64Bundle
     pdgltriMsmArm64Build
     mesaPvrNativeToolsBuild
     mesaPowervrArm64Build
