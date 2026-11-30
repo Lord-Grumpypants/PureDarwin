@@ -54,13 +54,13 @@ jobs:
         run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
       - name: Build ARM64 Argon desktop ramdisk for Tegra210
         if: matrix.arch == 'arm64'
-        run: nix build -L --option download-attempts 10 --fallback .#ramdisk-arm64-tegra210-sd-desktop
+        run: nix build -L --option download-attempts 10 --fallback -o "$RUNNER_TEMP/argon-ramdisk" .#ramdisk-arm64-tegra210-sd-desktop
       - name: Upload ARM64 Argon desktop ramdisk
         if: matrix.arch == 'arm64'
         uses: actions/upload-artifact@v4
         with:
           name: PureDarwin-Argon-arm64-tegra210
-          path: result/*
+          path: ${{ runner.temp }}/argon-ramdisk/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
