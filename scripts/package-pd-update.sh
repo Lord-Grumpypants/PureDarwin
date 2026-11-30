@@ -93,4 +93,4 @@ if [ "$ARCH" = arm64 ]; then cp "$TMP/update.tar.xz" "$OUT/update-arm64.tar.xz";
 cp "$TMP/manifest" "$OUT/manifest"
 cp "$TMP/manifest.sig" "$OUT/manifest.sig"
 echo "Created signed update in $OUT"
-echo "Publish manifest and manifest.sig to the update feed; upload update.tar.xz to the GitHub Release."
+echo "Publish manifest and manifest.sig to the $ARCH update feed; upload the matching archive to the GitHub Release."
