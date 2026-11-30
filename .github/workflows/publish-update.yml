@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           nix build -L --option download-attempts 10 --fallback \
             -o "$RUNNER_TEMP/argon-desktop-arm64" \
-            .#arm64Packages.argon-desktop-virt-arm64
+            .#arm64Packages.argon-qemu-arm64
           test -e "$RUNNER_TEMP/argon-desktop-arm64"
       - name: Upload ARM64 Argon desktop bundle
         if: matrix.arch == 'arm64'
@@ -81,8 +81,14 @@ jobs:
           echo "loop=$loop" >> "$GITHUB_OUTPUT"
           sudo udevadm settle
           sudo mkdir -p "$RUNNER_TEMP/system-root"
-          sudo mount -o ro "${loop}p2" "$RUNNER_TEMP/system-root"
+          sudo mount -o rw "${loop}p2" "$RUNNER_TEMP/system-root"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
+      - name: Install Argon desktop into ARM64 image
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          sudo cp -a "$RUNNER_TEMP/argon-desktop-arm64/." "$RUNNER_TEMP/system-root/"
+          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
       - name: Package and sign update
         env:
           PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
