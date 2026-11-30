@@ -4,7 +4,9 @@
 
 _pd_start:
     mov x0, sp
-    and sp, sp, # -16
+    mov x9, sp
+    and x9, x9, # -16
+    mov sp, x9
     bl _pd_init_main
 
 1:
