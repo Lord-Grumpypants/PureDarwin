@@ -131,6 +131,10 @@ jobs:
         with:
           name: pd-update-arm64
           path: artifacts/arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: PureDarwin-Argon-arm64-tegra210
+          path: artifacts/argon-arm64-tegra210
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -139,7 +143,7 @@ jobs:
           if ! gh release view "$UPDATE_VERSION" >/dev/null 2>&1; then
             gh release create "$UPDATE_VERSION" --title "PureDarwin $UPDATE_VERSION" --notes "Signed PureDarwin updates for x86_64 and arm64."
           fi
-          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz --clobber
+          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz artifacts/argon-arm64-tegra210/* --clobber
       - name: Assemble update feeds
         run: |
           set -euo pipefail
