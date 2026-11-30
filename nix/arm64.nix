@@ -827,6 +827,16 @@ let
     done
     rm -rf $out/nix-support $out/include $out/lib/pkgconfig
   '';
+  # Complete QEMU virt Argon payload: compositor/runtime plus AppKit desktop.
+  argonQemuArm64Bundle = pkgs.runCommand "puredarwin-argon-qemu-arm64" { } ''
+    mkdir -p $out
+    cp -rP --no-preserve=mode ${argonVirtArm64Bundle}/. $out/
+    cp -rP --no-preserve=mode ${argonDesktopVirtArm64Bundle}/. $out/
+    mkdir -p $out/etc
+    printf '%s\n' 'NEUSWC_ENV="ARGON_GFX=cpu SWC_WAIT_HW_FB=30"' 'NEUSWC_LOG=/var/log/neuswc.log' > $out/etc/neuswc.env
+    chmod 755 $out/bin/* $out/usr/bin/* $out/usr/libexec/* 2>/dev/null || true
+    find $out -type f \( -name '*.dylib' -o -path '*/MacOS/*' \) -exec chmod 755 {} + 2>/dev/null || true
+  '';
   # gallium nouveau (nvc0) on PDDRMnouveau through /dev/dri, for the jetson tx1's gm20b
   libdrmNouveauArm64Build = libdrmArm64Build.override { amdgpu = true; nouveau = true; };
   mesaNouveauArm64Build = mesaArm64Build.override {
@@ -2791,6 +2801,7 @@ in
     neuwldVirtArm64Build
     neuswcVirtArm64Build
     argonVirtArm64Bundle
+    argonQemuArm64Bundle
     gluVirtArm64Build
     corevideoVirtArm64Build
     quartzcoreVirtArm64Build
