@@ -3,8 +3,9 @@
 .macro SYSCALL name, number
 .globl _pd_sys_\name
 _pd_sys_\name:
-    mov x16, #(0x02000000 + \number)
-    svc #0
+    movz x16, #\number
+    movk x16, #0x0200, lsl #16
+    svc #0x80
     b.cs 1f
     ret
 1:
