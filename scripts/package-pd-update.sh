@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
-if [ "$#" -ne 5 ]; then
-  echo "usage: $0 <system-root> <version> <build> <ed25519-private-key> <archive-url>" >&2
+if [ "$#" -lt 5 ] || [ "$#" -gt 6 ]; then
+  echo "usage: $0 <system-root> <version> <build> <ed25519-private-key> <archive-url> [x86_64|arm64]" >&2
   exit 2
 fi
 ROOT=$(CDPATH= cd -- "$1" && pwd)
@@ -9,8 +9,10 @@ VERSION=$2
 BUILD=$3
 KEY=$(CDPATH= cd -- "$(dirname -- "$4")" && pwd)/$(basename -- "$4")
 URL=$5
+ARCH=${6:-x86_64}
+case "$ARCH" in x86_64|arm64) ;; *) echo "invalid architecture: $ARCH" >&2; exit 1 ;; esac
 case "$BUILD" in ""|*[!A-Za-z0-9._-]*) echo "invalid build identifier" >&2; exit 1 ;; esac
-case "$URL" in https://github.com/Lord-Grumpypants/PureDarwin/releases/download/*/update.tar.xz) ;; *) echo "invalid GitHub Release asset URL" >&2; exit 1 ;; esac
+case "$URL" in "https://github.com/Lord-Grumpypants/PureDarwin/releases/download/"*/"update-$ARCH.tar.xz") ;; *) echo "invalid GitHub Release asset URL for $ARCH" >&2; exit 1 ;; esac
 OUT=${PD_UPDATE_OUT:-"$PWD/pd-update-release"}
 mkdir -p "$OUT"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pd-update.XXXXXX")
@@ -68,8 +70,9 @@ xz -T0 -9e -c "$TMP/update.tar" > "$TMP/update.tar.xz"
 HASH=$(shasum -a 256 "$TMP/update.tar.xz" | awk '{print $1}')
 SIZE=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$TMP/update.tar.xz")
 {
-  printf 'PDUPDATE1\n'
+  printf 'PDUPDATE2\n'
   printf 'version=%s\n' "$VERSION"
+  printf 'arch=%s\n' "$ARCH"
   printf 'build=%s\n' "$BUILD"
   printf 'sha256=%s\n' "$HASH"
   printf 'size=%s\n' "$SIZE"
