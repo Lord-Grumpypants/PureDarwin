@@ -80,7 +80,8 @@ jobs:
           openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
           openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
           cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
-          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update-$UPDATE_ARCH.tar.xz"
+          if [[ "$UPDATE_ARCH" == arm64 ]]; then asset="update-arm64.tar.xz"; else asset="update.tar.xz"; fi
+          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/$asset"
           UPDATE_BUILD="$(nix eval --raw --impure --expr '(import ./nix/version.nix).build')"
           PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "${{ steps.rootfs.outputs.path }}" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" "$UPDATE_ARCH"
       - uses: actions/upload-artifact@v4
@@ -126,7 +127,7 @@ jobs:
           if ! gh release view "$UPDATE_VERSION" >/dev/null 2>&1; then
             gh release create "$UPDATE_VERSION" --title "PureDarwin $UPDATE_VERSION" --notes "Signed PureDarwin updates for x86_64 and arm64."
           fi
-          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update-x86_64.tar.xz artifacts/arm64/update-arm64.tar.xz --clobber
+          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz --clobber
       - name: Assemble update feeds
         run: |
           set -euo pipefail
