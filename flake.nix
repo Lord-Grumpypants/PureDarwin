@@ -2799,6 +2799,7 @@
             nvidia-580 = { image = "image-nvidia"; arch = "x86_64"; };
             nvidia-580-installer = { image = "image-nvidia-installer"; arch = "x86_64"; };
             arm64-virt-minimal = { image = "image-arm64-virt-minimal"; arch = "arm64"; };
+            arm64-virt-wayland = { image = "image-arm64-virt-wayland"; arch = "arm64"; };
           };
         in
         {
