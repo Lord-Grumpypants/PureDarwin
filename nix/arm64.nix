@@ -404,10 +404,7 @@ let
     src = ../src/ThirdParty/neuwld;
   };
   # argon's desktop on the stick: the AppKit stack over the freedreno mesa, from the x86 wiring
-  iosurfaceArm64Build = pdArm64.iosurface;
   gluMsmArm64Build = gluArm64Build.override { mesa = mesaMsmArm64Build; };
-  onyx2dArm64Build = pdArm64.onyx2d;
-  coregraphicsArm64Build = pdArm64.coregraphics;
   coretextArm64Build = mkArm64Build ./pkgs/apple/coretext.nix {
     libobjc = libobjcArm64Build;
     corefoundation = coreFoundationArm64Build;
@@ -446,7 +443,6 @@ let
     glu = gluMsmArm64Build;
     src = ../src/Frameworks/QuartzCore;
   };
-  windowserverArm64Build = pdArm64.windowserver;
   appkitMsmArm64Build = mkArm64Build ./pkgs/apple/appkit.nix {
     libobjc = libobjcArm64Build;
     corefoundation = coreFoundationArm64Build;
@@ -466,14 +462,12 @@ let
     glu = gluMsmArm64Build;
     src = ../src/Frameworks/AppKit;
   };
-  coredataArm64Build = pdArm64.coredata;
   cocoaMsmArm64Build = mkArm64Build ./pkgs/apple/cocoa.nix {
     foundation = foundationArm64Build;
     appkit = appkitMsmArm64Build;
     coredata = coredataArm64Build;
     src = ../src/Frameworks/Cocoa;
   };
-  carbonArm64Build = pdArm64.carbon;
   pddecorMsmArm64Build = mkArm64Build ./pkgs/apps/pddecor.nix ({
     iokit = iokitArm64Build;
     wayland = waylandArm64Build;
@@ -487,7 +481,6 @@ let
     src = ../src/Userspace/Dock;
   } // argonAppDeps);
   # CoreAudio and AudioToolbox, the menubar's volume control links them
-  audiotoolboxArm64Build = pdArm64.audiotoolbox;
   menubarMsmArm64Build = mkArm64Build ./pkgs/apps/menubar.nix ({
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
@@ -544,12 +537,8 @@ let
   };
 
   # generic ARM64 QEMU virt desktop: no board-specific DRM driver required
-  libdrmDriArm64Build = libdrmArm64Build.override { amdgpu = true; };
-  mesaVirtArm64Build = mesaArm64Build.override {
-    withMsmDrm = true;
-    withX11 = false;
-    libdrmAmdgpu = libdrmDriArm64Build;
-  };
+  # QEMU virt uses the generic ARM64 Mesa build; do not enable a board-specific DRM driver.
+  mesaVirtArm64Build = mesaArm64Build;
   pdgltriVirtArm64Build = mkArm64Build ./pkgs/gpu/pdgltri.nix { mesa = mesaVirtArm64Build; };
   # generic ARM64 Argon compositor for QEMU virt
   neuwldVirtArm64Build = mkArm64Build ./pkgs/wayland/neuwld.nix {
