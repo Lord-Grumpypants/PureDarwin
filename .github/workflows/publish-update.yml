@@ -52,6 +52,18 @@ jobs:
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
       - name: Build ${{ matrix.arch }} image
         run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
+      - name: Build ARM64 Argon desktop ramdisk for Tegra210
+        if: matrix.arch == 'arm64'
+        run: nix build -L --option download-attempts 10 --fallback .#ramdisk-arm64-tegra210-sd-desktop
+      - name: Upload ARM64 Argon desktop ramdisk
+        if: matrix.arch == 'arm64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PureDarwin-Argon-arm64-tegra210
+          path: result/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
       - name: Mount root filesystem
         id: rootfs
         shell: bash
