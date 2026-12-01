@@ -1917,6 +1917,9 @@ let
     puredarwinArch = "arm64";
     inherit arm64CrossToolchain;
     prebuiltLibSystem = libSystemArm64Build;
+    extraCmakeFlags = [
+      "-DPUREDARWIN_COREFOUNDATION_PREFIX=${coreFoundationArm64Build}"
+    ];
     # the xorg drivers build against the arm64 server sdk
     xorgDriverIncludes = [
       "${xorgNoGlxArm64Build}/usr/include/xorg"
