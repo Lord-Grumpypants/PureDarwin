@@ -1919,6 +1919,8 @@ let
     prebuiltLibSystem = libSystemArm64Build;
     extraCmakeFlags = [
       "-DPUREDARWIN_COREFOUNDATION_PREFIX=${coreFoundationArm64Build}"
+      "-DPD_OPENSSL_PREFIX=${opensslArm64Build}"
+      "-DPD_XZ_PREFIX=${xzArm64Build}"
     ];
     # the xorg drivers build against the arm64 server sdk
     xorgDriverIncludes = [
