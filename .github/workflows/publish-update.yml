@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           nix build -L --option download-attempts 10 --fallback \
             -o "$RUNNER_TEMP/argon-desktop-arm64" \
-            .#arm64Packages.argon-qemu-arm64
+            .#argon-qemu-arm64
           test -e "$RUNNER_TEMP/argon-desktop-arm64"
       - name: Upload ARM64 Argon desktop bundle
         if: matrix.arch == 'arm64'
