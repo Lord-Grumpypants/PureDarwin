@@ -1,3 +1,5 @@
+// PDSun50iUSB.cpp - allwinner h616/h618 usb1 host bring-up
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
 // allwinner h616/h618 usb1 host bring-up, the type-a port on the orange pi zero 3
 // u-boot tears usb down before booti, so clocks, resets, phy and vbus start from scratch
 
@@ -100,7 +102,7 @@ PDSun50i_isPlatform(void)
 	return sun50i;
 }
 
-// same order as linux ehci-platform, bus clocks then resets then phy then vbus
+// bus clocks, then resets, then phy and vbus, the order of FreeBSD's generic_ehci_fdt.c and aw_usbphy.c
 bool
 PDSun50iUSB_init(void)
 {
