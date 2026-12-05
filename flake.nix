@@ -2227,6 +2227,9 @@
             finder-msm-arm64 = finderMsmArm64Build;
             calculator-msm-arm64 = calculatorMsmArm64Build;
             argon-desktop-msm-arm64 = argonDesktopMsmArm64Bundle;
+            argon-desktop-virt-arm64 = arm64.argonDesktopVirtArm64Bundle;
+            argon-virt-arm64 = arm64.argonVirtArm64Bundle;
+            argon-qemu-arm64 = arm64.argonQemuArm64Bundle;
             pdgltri-msm-arm64 = pdgltriMsmArm64Build;
             mesa-nouveau-arm64 = mesaNouveauArm64Build;
             pdgltri-nouveau-arm64 = pdgltriNouveauArm64Build;
@@ -2799,6 +2802,7 @@
             nvidia-580 = { image = "image-nvidia"; arch = "x86_64"; };
             nvidia-580-installer = { image = "image-nvidia-installer"; arch = "x86_64"; };
             arm64-virt-minimal = { image = "image-arm64-virt-minimal"; arch = "arm64"; };
+            arm64-virt-wayland = { image = "image-arm64-virt-wayland"; arch = "arm64"; };
           };
         in
         {
