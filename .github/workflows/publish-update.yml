@@ -22,7 +22,7 @@ jobs:
           - arch: x86_64
             image: nvidia-580-installer
           - arch: arm64
-            image: arm64-virt-wayland
+            image: arm64-virt-wayland-argon
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -52,23 +52,6 @@ jobs:
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
       - name: Build ${{ matrix.arch }} image
         run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
-      - name: Build ARM64 Argon desktop bundle
-        if: matrix.arch == 'arm64'
-        run: |
-          set -euo pipefail
-          nix build -L --option download-attempts 10 --fallback \
-            -o "$RUNNER_TEMP/argon-desktop-arm64" \
-            .#legacyPackages.x86_64-linux.pd.arm64.argon-qemu
-          test -e "$RUNNER_TEMP/argon-desktop-arm64"
-      - name: Upload ARM64 Argon desktop bundle
-        if: matrix.arch == 'arm64'
-        uses: actions/upload-artifact@v4
-        with:
-          name: PureDarwin-Argon-arm64-desktop
-          path: ${{ runner.temp }}/argon-desktop-arm64
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
       - name: Mount root filesystem
         id: rootfs
         shell: bash
@@ -83,14 +66,12 @@ jobs:
           sudo mkdir -p "$RUNNER_TEMP/system-root"
           sudo mount -o rw "${loop}p2" "$RUNNER_TEMP/system-root"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
-      - name: Install Argon desktop into ARM64 image
+      - name: Verify ARM64 Argon desktop in image
         if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
-          sudo cp -a --remove-destination \
-            "$RUNNER_TEMP/argon-desktop-arm64/." \
-            "$RUNNER_TEMP/system-root/"
           test -x "$RUNNER_TEMP/system-root/bin/neuswc"
+          test -x "$RUNNER_TEMP/system-root/usr/libexec/argon-session"
       - name: Package and sign update
         env:
           PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
@@ -144,10 +125,6 @@ jobs:
         with:
           name: pd-update-arm64
           path: artifacts/arm64
-      - uses: actions/download-artifact@v4
-        with:
-          name: PureDarwin-Argon-arm64-desktop
-          path: artifacts/argon-arm64-desktop
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -156,7 +133,7 @@ jobs:
           if ! gh release view "$UPDATE_VERSION" >/dev/null 2>&1; then
             gh release create "$UPDATE_VERSION" --title "PureDarwin $UPDATE_VERSION" --notes "Signed PureDarwin updates for x86_64 and arm64."
           fi
-          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz artifacts/argon-arm64-desktop/* --clobber
+          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz --clobber
       - name: Assemble update feeds
         run: |
           set -euo pipefail

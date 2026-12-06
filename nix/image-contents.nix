@@ -91,6 +91,7 @@
 , asmjitTestArm64Build
 , zshArm64Build
 , pdadbdArm64Build ? null
+, argonQemuArm64Bundle
 # the drm drivers (amdgpu, i915) in the aux KC by default with their firmware, the GOP
 # framebuffer stays the fallback when none attaches
 , kcGpuBuild
@@ -832,6 +833,12 @@ let
         apfsprogs = pkgs.apfsprogs;
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-wayland-arm64-virt.img";
+      };
+      # Release image with the complete QEMU Argon desktop composed into the
+      # root filesystem by image.nix, not overlaid onto a finished disk image.
+      imageArm64VirtWaylandArgonBuild = imageArm64VirtWaylandBuild.override {
+        extraPackages = imageExtraPackagesArm64Nox ++ [ argonQemuArm64Bundle ];
+        imageFileName = "puredarwin-wayland-argon-arm64-virt.img";
       };
       # Apple M1 (t8103): the KC goes to the boot loader on its own, the disk is for Apple's NVMe and its 4 KiB blocks
       imageArm64T8103Build = imageArm64VirtWaylandBuild.override {
@@ -2184,6 +2191,7 @@ EOF
       netboot-arm64-virt-minimal = netbootArm64VirtMinimalBuild;
       image-arm64-virt-minimal-release = imageArm64VirtMinimalReleaseBuild;
       image-arm64-virt-wayland = imageArm64VirtWaylandBuild;
+      image-arm64-virt-wayland-argon = imageArm64VirtWaylandArgonBuild;
       image-arm64-virt-wayland-debug = imageArm64VirtWaylandDebugBuild;
       image-hfs = imageHfsBuild;
       image-apfs = imageApfsBuild;

@@ -1947,6 +1947,7 @@
           # Image contents (see nix/image-contents.nix).
           imageContents = import ./nix/image-contents.nix {
             pd = pd.x86_64;
+            argonQemuArm64Bundle = arm64.argonQemuArm64Bundle;
             inherit
               kcGpuBuild gpuDefaultPackages;
             tegra210Dtb = dtbTegra210P2371_2180;
@@ -2803,6 +2804,7 @@
             nvidia-580-installer = { image = "image-nvidia-installer"; arch = "x86_64"; };
             arm64-virt-minimal = { image = "image-arm64-virt-minimal"; arch = "arm64"; };
             arm64-virt-wayland = { image = "image-arm64-virt-wayland"; arch = "arm64"; };
+            arm64-virt-wayland-argon = { image = "image-arm64-virt-wayland-argon"; arch = "arm64"; };
           };
         in
         {

@@ -90,35 +90,47 @@ let
     staging="$out"
     mkdir -p "$staging"
 
+    # Merge trees recursively. A plain recursive cp can fail when a
+    # framework's source layout changes an existing path from file to directory
+    # (or the reverse). Directories merge; incoming files and symlinks win.
+    # Destination symlinks are always replaced, never followed.
+    mergeEntry() {
+      local source="$1" destination="$2" child
+      if [ -d "$source" ] && [ ! -L "$source" ]; then
+        if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
+          rm -rf -- "$destination"
+        fi
+        mkdir -p -- "$destination"
+        for child in "$source"/* "$source"/.[!.]* "$source"/..?*; do
+          [ -e "$child" ] || [ -L "$child" ] || continue
+          mergeEntry "$child" "$destination/$(basename "$child")"
+        done
+      else
+        rm -rf -- "$destination"
+        cp -a -- "$source" "$destination"
+      fi
+    }
+
     copyPackage() {
       local package="$1"
 
       echo "Installing $package into image staging tree"
-
       if [ ! -d "$package" ]; then
         echo "error: package path does not exist or is not a directory: $package" >&2
         exit 1
       fi
 
-      # A package may ship a top-level symlink (libiconv's include -> usr/include)
-      # purely so build-time consumers can say -I$dep/include. cp -a cannot put
-      # that over the staging tree's real directory, and it is not runtime
-      # content anyway, so skip those rather than fail the image.
+      # Top-level include symlinks are build-time conveniences, not runtime
+      # content; do not let one replace a real staged directory.
       local entry base
-      for entry in "$package"/* "$package"/.[!.]*; do
-        [ -e "$entry" ] || continue
+      for entry in "$package"/* "$package"/.[!.]* "$package"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
         base="$(basename "$entry")"
         if [ -L "$entry" ] && [ -d "$staging/$base" ] && [ ! -L "$staging/$base" ]; then
           echo "  skipping $base (symlink would clobber staged directory)"
           continue
         fi
-        if [ -d "$entry" ] && [ -L "$staging/$base" ]; then
-          echo "  replacing $base symlink with staged directory"
-          rm "$staging/$base"
-        fi
-        # replace files and never write through a staged symlink (framework-compat's CoreFoundation
-        # binary lands on corefoundation's link to /usr/lib/libCoreFoundation.dylib)
-        cp -a --remove-destination -- "$entry" "$staging"/
+        mergeEntry "$entry" "$staging/$base"
       done
       chmod -R u+rwX "$staging"
     }
