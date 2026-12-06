@@ -1,0 +1,7 @@
+PDUPDATE2
+version=26.5
+arch=arm64
+build=25F74
+sha256=66130e73ea003c662cef8328fcbb111ce3dad5ef4455af02d72b76ca87b0d28f
+size=189338360
+url=https://github.com/Lord-Grumpypants/PureDarwin/releases/download/26.5/update-arm64.tar.xz
