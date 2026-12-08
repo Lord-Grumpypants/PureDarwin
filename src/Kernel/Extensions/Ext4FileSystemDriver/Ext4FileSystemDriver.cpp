@@ -12,7 +12,6 @@
 #include <libkern/OSAtomic.h>
 
 #define kClassName        "Ext4FileSystemDriver"
-#define kMediaMatchKey    "media-match"
 #define kBootUUIDKey      "boot-uuid"
 #define kBootUUIDMediaKey "boot-uuid-media"
 
@@ -89,7 +88,6 @@ Ext4FileSystemDriver::mediaNotificationHandler(void * target, void * /*ref*/,
         if (fs == NULL) break;
         media = OSDynamicCast(IOMedia, service);
         if (media == NULL) break;
-        if (!media->isFormatted()) break;
 
         if (readExt4UUID(media, uuid) != kIOReturnSuccess) break;
 
@@ -122,7 +120,6 @@ Ext4FileSystemDriver::start(IOService * provider)
     OSDictionary *matching;
     OSString     *uuidString;
     IOService    *resourceService;
-    OSDictionary *dict;
 
     _matched = false;
 
@@ -142,12 +139,7 @@ Ext4FileSystemDriver::start(IOService * provider)
             break;
         }
 
-        dict = OSDynamicCast(OSDictionary, getProperty(kMediaMatchKey));
-        if (dict == NULL) break;
-        dict = OSDictionary::withDictionary(dict);
-        if (dict == NULL) break;
-
-        matching = IOService::serviceMatching("IOMedia", dict);
+        matching = IOService::serviceMatching("IOMedia");
         if (matching == NULL) break;
 
         retain();   /* held until we match (or free) */
