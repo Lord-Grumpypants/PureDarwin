@@ -2,6 +2,6 @@ PDUPDATE2
 version=26.5
 arch=arm64
 build=25F74
-sha256=0b11aa7e99940c65c545c62d0a11e0a302dbe8580e32a761a9af491855126a87
-size=189341520
+sha256=87ff4c5c23c269d9cd77c199a73ea12285294302619ba1891903addc25f59855
+size=189368964
 url=https://github.com/Lord-Grumpypants/PureDarwin/releases/download/26.5/update-arm64.tar.xz
