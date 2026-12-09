@@ -1,5 +1,5 @@
 #!/bin/sh
-# pdinstall: installs PureDarwin from the running system onto another disk
+# pdinstall: installs PureDarwin from the running system onto an APFS volume
 # the app reads its stdout, one line each: "step <name>", "progress <0-100>", "run <command>", "error <text>", "done <text>"
 
 # the app starts this from the desktop session, whose PATH may not have the disk tools
@@ -11,6 +11,7 @@ TARGET=/Volumes/PDInstall
 ESP=/Volumes/PDInstallEFI
 BOOTESP=/Volumes/PDBootEFI
 STANDALONE=/usr/standalone/PureDarwin
+APFS_GUID=7C3457EF-0000-11AA-AA11-00306543AC
 
 say() { echo "$*"; echo "$*" >> "$LOG"; }
 fail() { say "error $*"; cleanup; exit 1; }
@@ -142,8 +143,8 @@ copy_system() {
 	say "progress 85"
 }
 
-# loader, kernel and boot-args.txt into EFI/PureDarwin, with the root named by its ext4 uuid so another
-# Linux partition on the disk is never taken for it. removable=1 also fills EFI/BOOT, only on a disk we erased
+# loader, kernel and boot-args.txt into EFI/PureDarwin, with the root named by its APFS volume UUID.
+# removable=1 also fills EFI/BOOT, only on a disk we erased
 install_loader() {
 	disk=$1 esp=$2 root=$3 removable=$4
 	say "step Installing the loader"
@@ -166,8 +167,8 @@ install_loader() {
 
 	mkdir -p "$ESP/EFI/PureDarwin"
 	run cp "$src/BOOTX64.EFI" "$src/kernel" "$ESP/EFI/PureDarwin/"
-	# ext4-uuid is the filesystem's own uuid, boot-uuid would be matched against the gpt partition's
-	printf '%s ext4-uuid=%s' "$args" "$uuid" > "$ESP/EFI/PureDarwin/boot-args.txt"
+	# boot-uuid is matched against the APFS System volume UUID by AppleFileSystemDriver.
+	printf '%s boot-uuid=%s' "$args" "$uuid" > "$ESP/EFI/PureDarwin/boot-args.txt"
 	say "run boot-args: $(cat "$ESP/EFI/PureDarwin/boot-args.txt")"
 	if [ "$removable" = 1 ]; then
 		mkdir -p "$ESP/EFI/BOOT"
@@ -193,20 +194,31 @@ finish() {
 	sync
 	cleanup
 	run fsck_msdos -n "/dev/r${disk}s${esp}"
-	run e2fsck -fn "/dev/${disk}s${root}"
+	run apfsrw info "/dev/r${disk}s${root}"
+	run apfsrw ls "/dev/r${disk}s${root}"
 	say "progress 100"
 	say "done PureDarwin is installed on ${disk}s${root}"
 }
 
 format_root() {
-	say "step Formatting"
+	part=$1
+	disk=${part%s*}
+	index=${part##*s}
+	sectors=$(gpt show "$disk" | awk -v i="$index" '$3 == i { print $2; exit }')
+	[ -n "$sectors" ] || fail "could not determine the size of $part"
+	[ $((sectors % 8)) -eq 0 ] || fail "$part is not aligned to APFS 4096-byte blocks"
+	blocks=$((sectors / 8))
+
+	say "step Formatting APFS"
 	say "progress 8"
-	run mke2fs -q -t ext4 -L PureDarwin "/dev/$1"
-	# read before the mount, a mounted block device is busy for tune2fs
-	ROOTUUID=$(tune2fs -l "/dev/r$1" 2>/dev/null | awk '/Filesystem UUID/ { print $3 }')
-	[ -n "$ROOTUUID" ] || fail "no filesystem uuid on $1"
+	# libapfsrw creates the container and its initial volume directly on the partition.
+	run apfsrw mkcontainer "/dev/r$part" "$blocks" PDROOT
+	run apfsrw role "/dev/r$part" system
+	run apfsrw fixup "/dev/r$part"
+	ROOTUUID=$(apfsrw info "/dev/r$part" 2>>"$LOG" | awk '/^volume slot 0/ { sub(/^.* uuid /, ""); print; exit }')
+	[ -n "$ROOTUUID" ] || fail "could not read the APFS System volume UUID from $part"
 	mkdir -p "$TARGET"
-	run mount -t ext4 "/dev/$1" "$TARGET"
+	run mount -t apfs "/dev/$part" "$TARGET"
 }
 
 cmd_erase() {
@@ -220,7 +232,7 @@ cmd_erase() {
 	gpt destroy "$disk" >> "$LOG" 2>&1
 	run gpt create -f "$disk"
 	run gpt add -t efi -s 200m -l EFI "$disk"
-	run gpt add -t linux-data -l PureDarwin "$disk"
+	run gpt add -t "$APFS_GUID" -l PureDarwin "$disk"
 	sleep 1
 	[ -b "/dev/${disk}s2" ] || fail "the new partitions did not appear"
 	run newfs_msdos -F 32 -v EFI "/dev/r${disk}s1"
@@ -258,7 +270,7 @@ cmd_free() {
 		run newfs_msdos -F 32 -v EFI "/dev/r${disk}s${esp}"
 		before="$before $esp"
 	fi
-	run gpt add -t linux-data -b "$start" -s "$size" -l PureDarwin "$disk"
+	run gpt add -t "$APFS_GUID" -b "$start" -s "$size" -l PureDarwin "$disk"
 	sleep 1
 	root=$(gpt show "$disk" |
         awk '$3 ~ /^[0-9]+$/ { print $3 }' |
@@ -277,7 +289,7 @@ cmd_free() {
 
 
 # Create the first administrator account in the installed system.
-# The partition argument is the installed ext4 root partition, e.g. disk2s2.
+# The partition argument is the installed APFS root partition, e.g. disk2s2.
 cmd_account() {
     partition=$1
     username=$2
@@ -300,7 +312,7 @@ cmd_account() {
     say "progress 10"
 
     mkdir -p "$TARGET"
-    run mount -t ext4 "/dev/$partition" "$TARGET"
+    run mount -t apfs "/dev/$partition" "$TARGET"
 
     # Use dsuser from the live installer environment. Its --root mode
     # changes the process root before writing account data.
