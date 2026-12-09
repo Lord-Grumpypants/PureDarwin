@@ -25,7 +25,7 @@
 , espMB ? 64
 , rootMB ? 6144
 , apfsMB ? 128
-, rootFsType ? "ext4"
+, rootFsType ? "apfs"
 , rootfsTarball ? false
 , testAudioFile ? null
 , imageFileName ? "puredarwin.img"
@@ -39,7 +39,7 @@
 , ramdiskPrune ? []
 # the loader, kernel and boot args inside the system tree too, so pdinstall can install from media whose ESP it cannot mount
 , bootFilesInTree ? false
-# fixed uuid for the ext4 root partition and filesystem, for loaders that cannot scan the disk
+# optional fixed root UUID for loaders that cannot discover the installed filesystem
 # and take boot-uuid from boot-args (xnu-loader turns that into an IOMedia UUID root match)
 , rootUUID ? null
 # a first person for test images, { name, password, realName ? name, uid ? 501 }, an administrator as on
@@ -1228,7 +1228,7 @@ ${lib.optionalString rootfsTarball ''
   passthru = { inherit systemTree system; };
 
   meta = with lib; {
-    description = "Bootable PureDarwin GPT disk image (xnu-loader ESP + kc-tools kernel collection + ext4 BaseSystem root + APFS test container)";
+    description = "Bootable PureDarwin GPT disk image (FAT32 EFI System Partition + APFS system volume)";
     platforms = platforms.unix;
   };
 }
