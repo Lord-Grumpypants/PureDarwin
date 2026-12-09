@@ -121,6 +121,8 @@ Ext4FileSystemDriver::start(IOService * provider)
     OSString     *uuidString;
     IOService    *resourceService;
 
+    _notifier = NULL;
+    _uuidString = NULL;
     _matched = false;
 
     do {
