@@ -799,6 +799,8 @@ let
         kc = kcDebugBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         imageFileName = "puredarwin-debug.img";
       };
       imageArm64VirtBuild = pkgs.callPackage ../image.nix {
@@ -1129,6 +1131,8 @@ let
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         imageFileName = "puredarwin-wayland.img";
         bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 gen9_debug=1 ahci_debug=1 csr-active-config=0x23 dtrace_kernel_symbol_mode=1 pdnouveau=1";
       };
@@ -1277,6 +1281,8 @@ let
         kc = kcBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         # BIOS through the MBR stages, 64-bit and 32-bit UEFI from the ESP, as image does
         inherit legacyBoot;
         extraLoaders = [ { loader = xnuLoaderIa32; efiBinary = "BOOTIA32.EFI"; } ];
@@ -1381,6 +1387,8 @@ let
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         imageFileName = "puredarwin-wayland-minimal.img";
         espMB = 60;
         rootMB = 1200;
@@ -1391,7 +1399,7 @@ let
       };
       # the install and rescue drive: the desktop with the disk tools, pdinstall and Install PureDarwin
       imageInstallerBuild = imageWaylandMinimalBuild.override (old: {
-        extraPackages = old.extraPackages ++ [ pd.e2fsprogs pd.msdosCmds pd.pdbless pd.installer
+        extraPackages = old.extraPackages ++ [ pd.libapfsrw pd.msdosCmds pd.pdbless pd.installer
           # the stripped base system carries no userland, so the commands pdinstall runs come from it here
           (pkgs.runCommand "puredarwin-installer-commands" { } ''
             mkdir -p $out/sbin $out/usr/sbin
