@@ -809,6 +809,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 3072;
@@ -821,6 +823,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 3072;
@@ -833,6 +837,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-wayland-arm64-virt.img";
       };
@@ -855,6 +861,8 @@ let
         kc = kcArm64DebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-wayland-debug-arm64-virt.img";
       };
@@ -864,6 +872,8 @@ let
         kc = kcArm64DebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 768;
         rootMB = 512;
@@ -882,6 +892,8 @@ let
         kc = kcArm64Sun50iDebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 1024;
@@ -1021,6 +1033,8 @@ let
         kc = kcArm64Bcm2837ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-rpi3.img";
         espMB = 64;
@@ -1033,6 +1047,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 512;
