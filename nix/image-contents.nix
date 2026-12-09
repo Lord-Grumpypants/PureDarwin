@@ -91,6 +91,7 @@
 , asmjitTestArm64Build
 , zshArm64Build
 , pdadbdArm64Build ? null
+, argonQemuArm64Bundle
 # the drm drivers (amdgpu, i915) in the aux KC by default with their firmware, the GOP
 # framebuffer stays the fallback when none attaches
 , kcGpuBuild
@@ -803,6 +804,8 @@ let
         kc = kcDebugBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         imageFileName = "puredarwin-debug.img";
       };
       imageArm64VirtBuild = pkgs.callPackage ../image.nix {
@@ -811,6 +814,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 3072;
@@ -823,6 +828,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 3072;
@@ -835,8 +842,16 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-wayland-arm64-virt.img";
+      };
+      # Release image with the complete QEMU Argon desktop composed into the
+      # root filesystem by image.nix, not overlaid onto a finished disk image.
+      imageArm64VirtWaylandArgonBuild = imageArm64VirtWaylandBuild.override {
+        extraPackages = imageExtraPackagesArm64Nox ++ [ argonQemuArm64Bundle ];
+        imageFileName = "puredarwin-wayland-argon-arm64-virt.img";
       };
       # Apple M1 (t8103): the KC goes to the boot loader on its own, the disk is for Apple's NVMe and its 4 KiB blocks
       imageArm64T8103Build = imageArm64VirtWaylandBuild.override {
@@ -851,6 +866,8 @@ let
         kc = kcArm64DebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-wayland-debug-arm64-virt.img";
       };
@@ -860,13 +877,15 @@ let
         kc = kcArm64DebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 768;
         rootMB = 512;
         imageFileName = "puredarwin-arm64-virt-minimal.img";
         ramdiskMB = 512;
         # No rd=md0 here: this target has no useRamdisk, so nothing loads an
-        # md0 and IOFindBSDRoot panics on it. The loader publishes the ext4
+        # md0 and IOFindBSDRoot panics on it. The loader publishes the APFS
         # root it finds on the boot disk instead. The netboot target below is
         # the one that really boots from a ramdisk.
         bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 pdtrace=1 serial_video_mirror=1 no_interrupt_masked_debug=1";
@@ -878,6 +897,8 @@ let
         kc = kcArm64Sun50iDebugBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 1024;
@@ -1017,6 +1038,8 @@ let
         kc = kcArm64Bcm2837ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         imageFileName = "puredarwin-rpi3.img";
         espMB = 64;
@@ -1029,6 +1052,8 @@ let
         kc = kcArm64ReleaseBuild;
         xnuLoader = xnuLoaderArm64;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         efiBinary = "BOOTAA64.EFI";
         espMB = 64;
         rootMB = 512;
@@ -1127,6 +1152,8 @@ let
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         imageFileName = "puredarwin-wayland.img";
         bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 gen9_debug=1 ahci_debug=1 csr-active-config=0x23 dtrace_kernel_symbol_mode=1 pdnouveau=1";
       };
@@ -1275,6 +1302,8 @@ let
         kc = kcBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         # BIOS through the MBR stages, 64-bit and 32-bit UEFI from the ESP, as image does
         inherit legacyBoot;
         extraLoaders = [ { loader = xnuLoaderIa32; efiBinary = "BOOTIA32.EFI"; } ];
@@ -1379,6 +1408,8 @@ let
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
+        libapfsrw = pd.libapfsrw;
+        rootFsType = "apfs";
         imageFileName = "puredarwin-wayland-minimal.img";
         espMB = 60;
         rootMB = 1200;
@@ -1389,7 +1420,7 @@ let
       };
       # the install and rescue drive: the desktop with the disk tools, pdinstall and Install PureDarwin
       imageInstallerBuild = imageWaylandMinimalBuild.override (old: {
-        extraPackages = old.extraPackages ++ [ pd.e2fsprogs pd.msdosCmds pd.pdbless pd.installer
+        extraPackages = old.extraPackages ++ [ pd.apfsrwDarwin pd.msdosCmds pd.pdbless pd.installer
           # the stripped base system carries no userland, so the commands pdinstall runs come from it here
           (pkgs.runCommand "puredarwin-installer-commands" { } ''
             mkdir -p $out/sbin $out/usr/sbin
@@ -2189,6 +2220,7 @@ EOF
       netboot-arm64-virt-minimal = netbootArm64VirtMinimalBuild;
       image-arm64-virt-minimal-release = imageArm64VirtMinimalReleaseBuild;
       image-arm64-virt-wayland = imageArm64VirtWaylandBuild;
+      image-arm64-virt-wayland-argon = imageArm64VirtWaylandArgonBuild;
       image-arm64-virt-wayland-debug = imageArm64VirtWaylandDebugBuild;
       image-hfs = imageHfsBuild;
       image-apfs = imageApfsBuild;

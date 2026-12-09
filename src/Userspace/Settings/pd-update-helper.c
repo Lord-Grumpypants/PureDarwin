@@ -14,7 +14,15 @@
 extern char **environ;
 #define CACHE "/Library/UpdateCache"
 #define KEY "/System/Library/PrivateFrameworks/PDUpdate.framework/Resources/update-ed25519.pub"
+#if defined(__arm64__) || defined(__aarch64__)
+#define PD_ARCH "arm64"
+#define FEED "https://lord-grumpypants.github.io/PureDarwin/updates/arm64/"
+#define PD_UPDATE_ASSET "/update-arm64.tar.xz"
+#else
+#define PD_ARCH "x86_64"
 #define FEED "https://lord-grumpypants.github.io/PureDarwin/updates/x86_64/"
+#define PD_UPDATE_ASSET "/update.tar.xz"
+#endif
 #define RELEASE_PREFIX "https://github.com/Lord-Grumpypants/PureDarwin/releases/download/"
 
 static int fetch(const char *url, const char *tmp)
@@ -46,20 +54,32 @@ static int signature_ok(const char *manifest,const char *signature)
 static int manifest_metadata(const char *path,char *version_out,size_t version_cap,char *build_out,size_t build_cap)
 {
     FILE *fp=fopen(path,"r");if(!fp)return -1;
-    char line[256];int version_found=0,build_found=0;
-    if(!fgets(line,sizeof(line),fp)||strcmp(line,"PDUPDATE1\n")){fclose(fp);return -1;}
+    char line[256];int version_found=0,build_found=0,arch_found=0;
+    if(!fgets(line,sizeof(line),fp)){fclose(fp);return -1;}
+    int v2=!strcmp(line,"PDUPDATE2\n");
+    if(!v2 && strcmp(line,"PDUPDATE1\n")){fclose(fp);return -1;}
+#if !defined(__arm64__) && !defined(__aarch64__)
+    if(v2==0) { /* legacy x86_64 feed remains valid */ }
+#else
+    if(!v2){fclose(fp);return -1;}
+#endif
     while(fgets(line,sizeof(line),fp)){
         const char *value=NULL;char *out=NULL;size_t cap=0;int *found=NULL;
         if(!strncmp(line,"version=",8)){value=line+8;out=version_out;cap=version_cap;found=&version_found;}
         else if(!strncmp(line,"build=",6)){value=line+6;out=build_out;cap=build_cap;found=&build_found;}
-        else continue;
+        else if(!strncmp(line,"arch=",5)){
+            size_t n=strcspn(line+5,"\r\n");
+            if(!v2||arch_found||n!=strlen(PD_ARCH)||strncmp(line+5,PD_ARCH,n)){fclose(fp);return -1;}
+            arch_found=1;
+            continue;
+        } else continue;
         size_t n=strcspn(value,"\r\n");
         if(*found||!n||n>=cap){fclose(fp);return -1;}
         for(size_t i=0;i<n;i++)if(!((value[i]>='A'&&value[i]<='Z')||(value[i]>='a'&&value[i]<='z')||
             (value[i]>='0'&&value[i]<='9')||value[i]=='.'||value[i]=='_'||value[i]=='-')){fclose(fp);return -1;}
         memcpy(out,value,n);out[n]=0;*found=1;
     }
-    fclose(fp);return version_found&&build_found?0:-1;
+    fclose(fp);return version_found&&build_found&&(v2?arch_found:!strcmp(PD_ARCH,"x86_64"))?0:-1;
 }
 static int installed_build(char *out,size_t cap)
 {
@@ -92,7 +112,7 @@ static int archive_url(const char *path, char *out, size_t cap)
             fclose(fp);return -1;
         }
         const char *slash=memchr(value+prefix,'/',n-prefix);
-        if(!slash||slash==value+prefix||strcmp(slash,"/update.tar.xz")){
+        if(!slash||slash==value+prefix||strcmp(slash,PD_UPDATE_ASSET)){
             fclose(fp);return -1;
         }
         for(const char *p=value+prefix;p<slash;p++)

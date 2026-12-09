@@ -98,10 +98,29 @@ static int parse_manifest(const unsigned char *p, size_t n, unsigned char digest
     char *copy = strndup((const char *)p, n), *save = NULL;
     if (!copy) return -1;
     char *line = strtok_r(copy, "\n", &save);
-    if (!line || strcmp(line, "PDUPDATE1")) { free(copy); return -1; }
-    int hash = 0, bytes = 0, version = 0, build_found = 0, url = 0;
+    if (!line) { free(copy); return -1; }
+    int v2 = strcmp(line, "PDUPDATE2") == 0;
+    if (!v2 && strcmp(line, "PDUPDATE1")) { free(copy); return -1; }
+#if defined(__arm64__) || defined(__aarch64__)
+    const char *native_arch = "arm64";
+#elif defined(__x86_64__)
+    const char *native_arch = "x86_64";
+#else
+    const char *native_arch = "unsupported";
+#endif
+    char arch[16] = {0};
+    snprintf(arch, sizeof(arch), "%s", native_arch);
+    int hash = 0, bytes = 0, version = 0, arch_found = 0, build_found = 0, url = 0;
     while ((line = strtok_r(NULL, "\n", &save))) {
         if (!strncmp(line, "version=", 8) && !version && line[8]) version = 1;
+        else if (!strncmp(line, "arch=", 5) && !arch_found && v2) {
+            const char *value = line + 5;
+            if ((strcmp(value, "x86_64") && strcmp(value, "arm64")) || strcmp(value, native_arch)) {
+                free(copy); return -1;
+            }
+            snprintf(arch, sizeof(arch), "%s", value);
+            arch_found = 1;
+        }
         else if (!strncmp(line, "build=", 6) && !build_found) {
             const char *value = line + 6;
             size_t n = strlen(value);
@@ -128,8 +147,12 @@ static int parse_manifest(const unsigned char *p, size_t n, unsigned char digest
             const char *value = line + 4;
             size_t prefix_len = strlen(prefix), value_len = strlen(value);
             const char *slash = value_len > prefix_len ? strchr(value + prefix_len, '/') : NULL;
-            if (strncmp(value, prefix, prefix_len) || !slash || slash == value + prefix_len ||
-                strcmp(slash, "/update.tar.xz")) { free(copy); return -1; }
+            char expected_asset[64];
+            if (v2) snprintf(expected_asset, sizeof(expected_asset), "/update-%s.tar.xz", arch);
+            else snprintf(expected_asset, sizeof(expected_asset), "/update.tar.xz");
+            if ((v2 && !arch_found) || (!v2 && strcmp(native_arch, "x86_64")) ||
+                strncmp(value, prefix, prefix_len) || !slash || slash == value + prefix_len ||
+                strcmp(slash, expected_asset)) { free(copy); return -1; }
             for (const char *q = value + prefix_len; q < slash; q++)
                 if (!((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
                       (*q >= '0' && *q <= '9') || *q == '.' || *q == '_' || *q == '-')) {
@@ -138,7 +161,7 @@ static int parse_manifest(const unsigned char *p, size_t n, unsigned char digest
             url = 1;
         } else { free(copy); return -1; }
     }
-    free(copy); return hash && bytes && version && build_found && url ? 0 : -1;
+    free(copy); return hash && bytes && version && (v2 ? arch_found : !strcmp(native_arch, "x86_64")) && build_found && url ? 0 : -1;
 }
 static int installed_build(char *out,size_t cap)
 {

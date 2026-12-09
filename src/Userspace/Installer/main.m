@@ -1026,8 +1026,8 @@ static Slice *partSlice(NSString *type, unsigned long long start, unsigned long 
                     @[ [NSString stringWithFormat:NSLocalizedString(@"PureDarwin, %@", @""), sizeString([self plannedBytes])], accent() ] ]
                y:y + 44 x:x + 12];
     NSRect r = NSMakeRect(x, y + 60, w, 44);
-    [self row:r title:NSLocalizedString(@"Format", @"") sub:NSLocalizedString(@"ext4, journaled, readable from Linux", @"") divider:YES];
-    [self segment:@[ @"ext4", @"APFS" ] on:0 enabled:@[ @YES, @NO ] in:r rects:NULL];
+    [self row:r title:NSLocalizedString(@"Format", @"") sub:NSLocalizedString(@"APFS, native Darwin filesystem", @"") divider:YES];
+    [self segment:@[ @"APFS" ] on:0 enabled:@[ @YES ] in:r rects:NULL];
     y += 104 + 18;
 
     y = [self cardTitle:NSLocalizedString(@"What happens", @"") at:y];
@@ -1200,7 +1200,7 @@ static Slice *partSlice(NSString *type, unsigned long long start, unsigned long 
 
     Disk *d = [self selectedDisk];
     NSArray *rows = _error ? @[ @[ NSLocalizedString(@"Log", @""), @"/tmp/pdinstall.log" ] ]
-                           : @[ @[ NSLocalizedString(@"Installed on", @""), _result ?: d.name ?: @"" ], @[ NSLocalizedString(@"Format", @""), NSLocalizedString(@"ext4, journaled", @"") ] ];
+                           : @[ @[ NSLocalizedString(@"Installed on", @""), _result ?: d.name ?: @"" ], @[ NSLocalizedString(@"Format", @""), NSLocalizedString(@"APFS", @"") ] ];
     [self card:NSMakeRect(x, y, w, [rows count] * 38)];
     for (NSUInteger i = 0; i < [rows count]; i++) {
         NSRect r = NSMakeRect(x, y + i * 38, w, 38);

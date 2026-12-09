@@ -1,71 +1,58 @@
-name: Publish signed update
-
+name: Publish signed updates
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       version:
-        description: PureDarwin update version (for example 26.5.1)
+        description: PureDarwin update version
         required: true
         type: string
-
 permissions:
   contents: write
-
 concurrency:
   group: publish-pd-update
   cancel-in-progress: false
-
 jobs:
-  build-and-publish:
-    name: Build, sign, and publish NVIDIA 580 x86_64 update
+  build-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            image: nvidia-580-installer
+          - arch: arm64
+            image: arm64-virt-wayland-argon
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
       UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+      UPDATE_ARCH: ${{ matrix.arch }}
+      UPDATE_IMAGE: ${{ matrix.image }}
       PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
-
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           submodules: recursive
-
-      - name: Validate signing key secret
-        shell: bash
+      - name: Validate signing key
         run: |
-          if [[ -z "$PD_UPDATE_SIGNING_KEY_B64" ]]; then
-            echo "::error::Set the PD_UPDATE_ED25519_PRIVATE_KEY_B64 repository secret to the base64-encoded Ed25519 PEM private key."
-            exit 1
-          fi
-          if [[ -z "$UPDATE_VERSION" ]]; then
-            echo "::error::No update version was supplied."
-            exit 1
-          fi
-
-      - name: Install system tools
+          set -euo pipefail
+          test -n "$PD_UPDATE_SIGNING_KEY_B64" || { echo "::error::Missing PD_UPDATE_ED25519_PRIVATE_KEY_B64"; exit 1; }
+          test -n "$UPDATE_VERSION" || { echo "::error::Missing update version"; exit 1; }
+      - name: Install tools
         run: |
           sudo apt-get update
           sudo apt-get install -y e2fsprogs xz-utils zstd
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
             extra-substituters = https://hydra.lab004.dev
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
-
-      - name: Build PureDarwin NVIDIA 580 x86_64 image
-        run: |
-          nix build -L \
-            --option download-attempts 10 \
-            --fallback \
-            .#hydraJobs.release.nvidia-580-installer
-
-      - name: Mount the image root filesystem
+      - name: Build ${{ matrix.arch }} image
+        run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
+      - name: Mount root filesystem
         id: rootfs
         shell: bash
         run: |
@@ -77,13 +64,18 @@ jobs:
           echo "loop=$loop" >> "$GITHUB_OUTPUT"
           sudo udevadm settle
           sudo mkdir -p "$RUNNER_TEMP/system-root"
-          sudo mount -o ro "${loop}p2" "$RUNNER_TEMP/system-root"
+          sudo mount -o rw "${loop}p2" "$RUNNER_TEMP/system-root"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
-
+      - name: Verify ARM64 Argon desktop in image
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
+          test -x "$RUNNER_TEMP/system-root/usr/libexec/argon-session"
       - name: Package and sign update
-        shell: bash
         env:
           PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
+        shell: bash
         run: |
           set -euo pipefail
           key="$RUNNER_TEMP/pd-update-ed25519.pem"
@@ -94,53 +86,81 @@ jobs:
           openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
           openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
           cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
-          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update.tar.xz"
+          if [[ "$UPDATE_ARCH" == arm64 ]]; then asset="update-arm64.tar.xz"; else asset="update.tar.xz"; fi
+          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/$asset"
           UPDATE_BUILD="$(nix eval --raw --impure --expr '(import ./nix/version.nix).build')"
-          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" \
-            sh scripts/package-pd-update.sh "${{ steps.rootfs.outputs.path }}" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url"
-          mkdir -p site/updates/x86_64
-          cp "$RUNNER_TEMP/update-release/"{manifest,manifest.sig} site/updates/x86_64/
-          printf '<!doctype html>\n<meta charset="utf-8">\n<title>PureDarwin updates</title>\n<p>PureDarwin update feed.</p>\n' > site/index.html
-          touch site/.nojekyll
-
-      - name: Upload signed update
-        uses: actions/upload-artifact@v4
+          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "${{ steps.rootfs.outputs.path }}" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" "$UPDATE_ARCH"
+      - name: Unmount image before compression
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ steps.rootfs.outputs.loop }}" ]]; then
+            sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
+            sudo losetup -d "${{ steps.rootfs.outputs.loop }}" 2>/dev/null || true
+          fi
+      - name: Compress disk image
+        run: |
+          set -euo pipefail
+          zstd -T0 -19 --long=27 --force "$RUNNER_TEMP/puredarwin.img" -o "$RUNNER_TEMP/puredarwin.img.zst"
+          zstd -t "$RUNNER_TEMP/puredarwin.img.zst"
+      - uses: actions/upload-artifact@v4
         with:
-          name: pd-update-${{ env.UPDATE_VERSION }}
+          name: pd-update-${{ matrix.arch }}
           path: ${{ runner.temp }}/update-release
           if-no-files-found: error
-
-      - name: Publish GitHub Release asset
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if ! gh release view "$UPDATE_VERSION" >/dev/null 2>&1; then
-            gh release create "$UPDATE_VERSION" --title "PureDarwin $UPDATE_VERSION" --notes "PureDarwin signed system update."
-          fi
-          gh release upload "$UPDATE_VERSION" "$RUNNER_TEMP/update-release/update.tar.xz" --clobber
-
-      - name: Unmount image
-        run: |
-          if [[ -n "${{ steps.rootfs.outputs.loop }}" ]]; then
-            sudo umount "$RUNNER_TEMP/system-root" || true
-            sudo losetup -d "${{ steps.rootfs.outputs.loop }}" || true
-          fi
-
-      - name: Upload PureDarwin disk image
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: PureDarwin-${{ env.UPDATE_VERSION }}-x86_64-nvidia-580
-          path: ${{ runner.temp }}/puredarwin.img
+          name: PureDarwin-${{ env.UPDATE_VERSION }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/puredarwin.img.zst
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
-
-      - name: Publish GitHub Pages feed
-        uses: peaceiris/actions-gh-pages@v4
+      - name: Unmount root filesystem
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${{ steps.rootfs.outputs.loop }}" ]]; then
+            sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
+            sudo losetup -d "${{ steps.rootfs.outputs.loop }}" 2>/dev/null || true
+          fi
+  publish:
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    env:
+      UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pd-update-x86_64
+          path: artifacts/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: pd-update-arm64
+          path: artifacts/arm64
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$UPDATE_VERSION" >/dev/null 2>&1; then
+            gh release create "$UPDATE_VERSION" --title "PureDarwin $UPDATE_VERSION" --notes "Signed PureDarwin updates for x86_64 and arm64."
+          fi
+          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz --clobber
+      - name: Assemble update feeds
+        run: |
+          set -euo pipefail
+          mkdir -p site/updates/x86_64 site/updates/arm64
+          cp artifacts/x86_64/manifest artifacts/x86_64/manifest.sig site/updates/x86_64/
+          cp artifacts/arm64/manifest artifacts/arm64/manifest.sig site/updates/arm64/
+          printf '<!doctype html>\n<meta charset="utf-8">\n<title>PureDarwin updates</title>\n<p>Choose the feed matching your system architecture.</p>\n' > site/index.html
+          touch site/.nojekyll
+      - uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: gh-pages
           publish_dir: ./site
           force_orphan: false
           keep_files: false
-          commit_message: "Publish PureDarwin update ${{ env.UPDATE_VERSION }}"
+          commit_message: "Publish PureDarwin $UPDATE_VERSION x86_64 and arm64 updates"

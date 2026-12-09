@@ -637,6 +637,9 @@
     cmake = pkgs.cmake;
     ninja = pkgs.ninja;
   };
+  apfsrwDarwin = callPackage ../pkgs/apps/apfsrw.nix {
+    libSystem = self.libSystem;
+  };
   libcroco = callPackage ../pkgs/x11/xorg-cross-lib.nix {
     nativeMesonTools = self.nativeMesonToolsDir;
     guestPrefix = true;

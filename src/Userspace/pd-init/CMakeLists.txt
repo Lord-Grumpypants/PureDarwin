@@ -1,8 +1,19 @@
 add_darwin_executable(pd-init MACOSX_VERSION_MIN 26.5)
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(PD_INIT_ASM_SOURCES
+        entry.arm64.S
+        syscalls.arm64.S
+    )
+else()
+    set(PD_INIT_ASM_SOURCES
+        entry.S
+        syscalls.S
+    )
+endif()
+
 target_sources(pd-init PRIVATE
-    entry.S
-    syscalls.S
+    ${PD_INIT_ASM_SOURCES}
     main.c
 )
 

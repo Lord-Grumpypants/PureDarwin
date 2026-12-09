@@ -203,7 +203,7 @@
 "Format" = "Format";
 
 /* No comment provided by engineer. */
-"ext4, journaled, readable from Linux" = "ext4, Journaled, unter Linux lesbar";
+"APFS, native Darwin filesystem" = "APFS, natives Darwin-Dateisystem";
 
 /* No comment provided by engineer. */
 "What happens" = "Was passiert";
@@ -260,7 +260,7 @@
 "Format" = "Format";
 
 /* No comment provided by engineer. */
-"ext4, journaled" = "ext4, Journaled";
+"APFS" = "APFS";
 
 /* No comment provided by engineer. */
 "To continue, agree to the terms of the licence." = "Stimme den Lizenzbedingungen zu, um fortzufahren.";

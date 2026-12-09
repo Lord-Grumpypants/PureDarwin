@@ -37,20 +37,10 @@
 			<key>media-match</key>
 			<dict>
 				<key>IOPropertyMatch</key>
-				<array>
-					<dict>
-						<key>Content Hint</key>
-						<string>0FC63DAF-8483-4772-8E79-3D69D8477DE4</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>Linux</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-				</array>
+				<dict>
+					<key>Leaf</key>
+					<true/>
+				</dict>
 			</dict>
 		</dict>
 	</dict>

@@ -52,6 +52,6 @@
 		<string>11.2</string>
 	</dict>
 	<key>OSBundleRequired</key>
-	<string>Root</string>
+	<string>Local-Root</string>
 </dict>
 </plist>
