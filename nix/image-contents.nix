@@ -880,7 +880,7 @@ let
         imageFileName = "puredarwin-arm64-virt-minimal.img";
         ramdiskMB = 512;
         # No rd=md0 here: this target has no useRamdisk, so nothing loads an
-        # md0 and IOFindBSDRoot panics on it. The loader publishes the ext4
+        # md0 and IOFindBSDRoot panics on it. The loader publishes the APFS
         # root it finds on the boot disk instead. The netboot target below is
         # the one that really boots from a ramdisk.
         bootArgs = "-v debug=0x218 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 pdtrace=1 serial_video_mirror=1 no_interrupt_masked_debug=1";
