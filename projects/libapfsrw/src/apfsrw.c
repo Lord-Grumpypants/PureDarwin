@@ -1122,13 +1122,27 @@ static int load_volume(struct apfsrw *fs)
     if (fstat(fs->fd, &st) != 0)
         return APFSRW_EIO;
     fs->image_blocks = (uint64_t)st.st_size / APFSRW_BLOCK_SIZE;
-    // a block device reports no size: its end is where a seek to the end lands
+    // Linux block devices report their size through SEEK_END. Darwin exposes
+    // raw disks as character devices, whose size comes from Disk I/O Kit ioctls.
     if (S_ISBLK(st.st_mode)) {
         off_t end = lseek(fs->fd, 0, SEEK_END);
 
         if (end > 0)
             fs->image_blocks = (uint64_t)end / APFSRW_BLOCK_SIZE;
     }
+#ifdef __APPLE__
+    else if (S_ISCHR(st.st_mode)) {
+        uint64_t device_blocks = 0;
+        uint32_t device_block_size = 0;
+
+        if (ioctl(fs->fd, DKIOCGETBLOCKCOUNT, &device_blocks) == 0 &&
+            ioctl(fs->fd, DKIOCGETBLOCKSIZE, &device_block_size) == 0 &&
+            device_block_size != 0) {
+            fs->image_blocks = device_blocks * device_block_size /
+                APFSRW_BLOCK_SIZE;
+        }
+    }
+#endif
 #else
     // apfsrw_open_kernel() already knows the device size
     if (fs->image_blocks == 0)
