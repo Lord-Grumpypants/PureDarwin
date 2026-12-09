@@ -11,7 +11,7 @@ TARGET=/Volumes/PDInstall
 ESP=/Volumes/PDInstallEFI
 BOOTESP=/Volumes/PDBootEFI
 STANDALONE=/usr/standalone/PureDarwin
-APFS_GUID=7C3457EF-0000-11AA-AA11-00306543AC
+APFS_GUID=7C3457EF-0000-11AA-AA11-00306543ECAC
 
 say() { echo "$*"; echo "$*" >> "$LOG"; }
 fail() { say "error $*"; cleanup; exit 1; }
