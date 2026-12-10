@@ -8,37 +8,34 @@ on:
         description: PureDarwin update version
         required: true
         type: string
+
 permissions:
   contents: write
+
 concurrency:
   group: publish-pd-update
   cancel-in-progress: false
+
+env:
+  UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+
 jobs:
-  build-and-package:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            image: nvidia-580-installer
-          - arch: arm64
-            image: arm64-virt-wayland-argon
+  build-x86_64:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
-      UPDATE_ARCH: ${{ matrix.arch }}
-      UPDATE_IMAGE: ${{ matrix.image }}
+      UPDATE_ARCH: x86_64
+      UPDATE_IMAGE: nvidia-580-installer
       PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Validate signing key
+      - name: Validate inputs
         run: |
           set -euo pipefail
-          test -n "$PD_UPDATE_SIGNING_KEY_B64" || { echo "::error::Missing PD_UPDATE_ED25519_PRIVATE_KEY_B64"; exit 1; }
-          test -n "$UPDATE_VERSION" || { echo "::error::Missing update version"; exit 1; }
+          test -n "$PD_UPDATE_SIGNING_KEY_B64"
+          test -n "$UPDATE_VERSION"
       - name: Install tools
         run: |
           sudo apt-get update
@@ -50,9 +47,9 @@ jobs:
             accept-flake-config = true
             extra-substituters = https://hydra.lab004.dev
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
-      - name: Build ${{ matrix.arch }} image
+      - name: Build x86_64 image
         run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
-      - name: Mount root filesystem
+      - name: Mount ext4 root filesystem
         id: rootfs
         shell: bash
         run: |
@@ -66,13 +63,7 @@ jobs:
           sudo mkdir -p "$RUNNER_TEMP/system-root"
           sudo mount -o rw "${loop}p2" "$RUNNER_TEMP/system-root"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
-      - name: Verify ARM64 Argon desktop in image
-        if: matrix.arch == 'arm64'
-        run: |
-          set -euo pipefail
-          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
-          test -x "$RUNNER_TEMP/system-root/usr/libexec/argon-session"
-      - name: Package and sign update
+      - name: Package and sign x86_64 update
         env:
           PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
         shell: bash
@@ -86,49 +77,152 @@ jobs:
           openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
           openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
           cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
-          if [[ "$UPDATE_ARCH" == arm64 ]]; then asset="update-arm64.tar.xz"; else asset="update.tar.xz"; fi
-          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/$asset"
+          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update.tar.xz"
           UPDATE_BUILD="$(nix eval --raw --impure --expr '(import ./nix/version.nix).build')"
-          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "${{ steps.rootfs.outputs.path }}" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" "$UPDATE_ARCH"
-      - name: Unmount image before compression
+          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" x86_64
+      - name: Unmount ext4 root filesystem
         if: always()
         shell: bash
         run: |
-          set -euo pipefail
           if [[ -n "${{ steps.rootfs.outputs.loop }}" ]]; then
             sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
             sudo losetup -d "${{ steps.rootfs.outputs.loop }}" 2>/dev/null || true
           fi
-      - name: Compress disk image
-        run: |
-          set -euo pipefail
-          zstd -T0 -19 --long=27 --force "$RUNNER_TEMP/puredarwin.img" -o "$RUNNER_TEMP/puredarwin.img.zst"
-          zstd -t "$RUNNER_TEMP/puredarwin.img.zst"
       - uses: actions/upload-artifact@v4
         with:
-          name: pd-update-${{ matrix.arch }}
+          name: pd-update-x86_64
           path: ${{ runner.temp }}/update-release
           if-no-files-found: error
+
+  build-arm64-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            extra-substituters = https://hydra.lab004.dev
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
+      - name: Build ARM64 Argon APFS image
+        run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.arm64-virt-wayland-argon"
+      - name: Compress image for transfer
+        run: |
+          set -euo pipefail
+          image="$(find -L result -maxdepth 1 -type f -name '*.img' -print -quit)"
+          if [[ -z "$image" ]]; then
+            image="$(find -L result -maxdepth 1 -type f -name '*.img.zst' -print -quit)"
+            test -n "$image"
+            cp "$image" "$RUNNER_TEMP/puredarwin-arm64.img.zst"
+          else
+            zstd -T0 -19 --long=27 "$image" -o "$RUNNER_TEMP/puredarwin-arm64.img.zst"
+          fi
+          zstd -t "$RUNNER_TEMP/puredarwin-arm64.img.zst"
       - uses: actions/upload-artifact@v4
         with:
-          name: PureDarwin-${{ env.UPDATE_VERSION }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/puredarwin.img.zst
+          name: puredarwin-arm64-image
+          path: ${{ runner.temp }}/puredarwin-arm64.img.zst
           if-no-files-found: error
           compression-level: 0
-          retention-days: 30
-      - name: Unmount root filesystem
+          retention-days: 2
+
+  package-arm64:
+    needs: build-arm64-image
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      UPDATE_ARCH: arm64
+      PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: puredarwin-arm64-image
+          path: ${{ runner.temp }}/image
+      - name: Install image tools
+        run: brew install zstd
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          test -n "$PD_UPDATE_SIGNING_KEY_B64"
+          test -n "$UPDATE_VERSION"
+      - name: Decompress and mount APFS root read-only
+        id: rootfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/image/puredarwin-arm64.img.zst"
+          zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-arm64.img"
+          mkdir -p "$RUNNER_TEMP/system-root"
+          disk="$(hdiutil attach -readonly -nomount "$RUNNER_TEMP/puredarwin-arm64.img" | awk '/^\/dev\/disk[0-9]+/ {print $1; exit}')"
+          test -n "$disk"
+          echo "disk=$disk" >> "$GITHUB_OUTPUT"
+          for attempt in {1..30}; do
+            volume="$(diskutil apfs list -plist | python3 -c '
+          import plistlib, sys
+          data = plistlib.loads(sys.stdin.buffer.read())
+          def walk(obj):
+              if isinstance(obj, dict):
+                  if obj.get("VolumeName") == "PDROOT" and obj.get("DeviceIdentifier"):
+                      print(obj["DeviceIdentifier"])
+                  for value in obj.values():
+                      walk(value)
+              elif isinstance(obj, list):
+                  for value in obj:
+                      walk(value)
+          walk(data)
+          ' | head -n 1)"
+            if [[ -n "$volume" ]]; then break; fi
+            sleep 2
+          done
+          test -n "$volume" || { echo "::error::Could not find the PDROOT APFS volume in attached image"; diskutil apfs list; exit 1; }
+          echo "volume=$volume" >> "$GITHUB_OUTPUT"
+          diskutil mount readOnly -mountPoint "$RUNNER_TEMP/system-root" "$volume"
+          test -d "$RUNNER_TEMP/system-root/System"
+          test -d "$RUNNER_TEMP/system-root/usr"
+          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
+          test -x "$RUNNER_TEMP/system-root/usr/libexec/argon-session"
+          echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
+      - name: Package and sign ARM64 update
+        env:
+          PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/pd-update-ed25519.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$PD_UPDATE_SIGNING_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/update-signing-key.pub"
+          openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
+          openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
+          cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
+          UPDATE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
+          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update-arm64.tar.xz"
+          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" arm64
+      - name: Unmount APFS and detach image
         if: always()
         shell: bash
         run: |
-          if [[ -n "${{ steps.rootfs.outputs.loop }}" ]]; then
-            sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
-            sudo losetup -d "${{ steps.rootfs.outputs.loop }}" 2>/dev/null || true
-          fi
+          disk="${{ steps.rootfs.outputs.disk }}"
+          volume="${{ steps.rootfs.outputs.volume }}"
+          if [[ -n "$volume" ]]; then diskutil unmount "$volume" 2>/dev/null || true; fi
+          if [[ -n "$disk" ]]; then hdiutil detach "$disk" 2>/dev/null || hdiutil detach -force "$disk" 2>/dev/null || true; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pd-update-arm64
+          path: ${{ runner.temp }}/update-release
+          if-no-files-found: error
+
   publish:
-    needs: build-and-package
+    needs: [build-x86_64, package-arm64]
     runs-on: ubuntu-latest
-    env:
-      UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
