@@ -98,10 +98,21 @@ static int parse_manifest(const unsigned char *p, size_t n, unsigned char digest
     char *copy = strndup((const char *)p, n), *save = NULL;
     if (!copy) return -1;
     char *line = strtok_r(copy, "\n", &save);
-    if (!line || strcmp(line, "PDUPDATE1")) { free(copy); return -1; }
-    int hash = 0, bytes = 0, version = 0, build_found = 0, url = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+    const char *expected_arch = "arm64";
+    const char *expected_format = "PDUPDATE2";
+    const char *expected_asset = "/update-arm64.tar.xz";
+#else
+    const char *expected_arch = "x86_64";
+    const char *expected_format = "PDUPDATE1";
+    const char *expected_asset = "/update.tar.xz";
+#endif
+    if (!line || strcmp(line, expected_format)) { free(copy); return -1; }
+    int hash = 0, bytes = 0, version = 0, build_found = 0, url = 0, arch_found = 0;
     while ((line = strtok_r(NULL, "\n", &save))) {
         if (!strncmp(line, "version=", 8) && !version && line[8]) version = 1;
+        else if (!strncmp(line, "arch=", 5) && !arch_found &&
+                 !strcmp(line + 5, expected_arch)) arch_found = 1;
         else if (!strncmp(line, "build=", 6) && !build_found) {
             const char *value = line + 6;
             size_t n = strlen(value);
@@ -129,7 +140,7 @@ static int parse_manifest(const unsigned char *p, size_t n, unsigned char digest
             size_t prefix_len = strlen(prefix), value_len = strlen(value);
             const char *slash = value_len > prefix_len ? strchr(value + prefix_len, '/') : NULL;
             if (strncmp(value, prefix, prefix_len) || !slash || slash == value + prefix_len ||
-                strcmp(slash, "/update.tar.xz")) { free(copy); return -1; }
+                strcmp(slash, expected_asset)) { free(copy); return -1; }
             for (const char *q = value + prefix_len; q < slash; q++)
                 if (!((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') ||
                       (*q >= '0' && *q <= '9') || *q == '.' || *q == '_' || *q == '-')) {
@@ -138,7 +149,12 @@ static int parse_manifest(const unsigned char *p, size_t n, unsigned char digest
             url = 1;
         } else { free(copy); return -1; }
     }
-    free(copy); return hash && bytes && version && build_found && url ? 0 : -1;
+    free(copy);
+#if defined(__aarch64__) || defined(__arm64__)
+    return hash && bytes && version && build_found && url && arch_found ? 0 : -1;
+#else
+    return hash && bytes && version && build_found && url && !arch_found ? 0 : -1;
+#endif
 }
 static int installed_build(char *out,size_t cap)
 {
