@@ -33,7 +33,9 @@ stdenv.mkDerivation {
       third_party/libzbitmap/libzbitmap.c \
       tools/apfsrw.c
     do
-      object="objs/$(basename "$source" .c).o"
+      # Preserve the source path: src/apfsrw.c and tools/apfsrw.c
+      # otherwise both become objs/apfsrw.o and the CLI object overwrites the library.
+      object="objs/$(printf '%s' "$source" | tr '/' '_').o"
       $cc $common -c "$source" -o "$object"
     done
 
