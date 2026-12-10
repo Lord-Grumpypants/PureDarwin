@@ -160,24 +160,31 @@ jobs:
           image="$RUNNER_TEMP/image/puredarwin-arm64.img.zst"
           zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-arm64.img"
           mkdir -p "$RUNNER_TEMP/system-root"
-          disk="$(hdiutil attach -readonly -nomount "$RUNNER_TEMP/puredarwin-arm64.img" | awk '/^\/dev\/disk[0-9]+/ {print $1; exit}')"
+          disk="$(hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/puredarwin-arm64.img" | awk '/^\/dev\/disk[0-9]+/ {print $1; exit}')"
           test -n "$disk"
           echo "disk=$disk" >> "$GITHUB_OUTPUT"
           for attempt in {1..30}; do
             volume="$(diskutil apfs list -plist | python3 -c '
           import plistlib, sys
           data = plistlib.loads(sys.stdin.buffer.read())
-          def walk(obj):
+          def find_volume(obj):
               if isinstance(obj, dict):
                   if obj.get("VolumeName") == "PDROOT" and obj.get("DeviceIdentifier"):
-                      print(obj["DeviceIdentifier"])
+                      return obj["DeviceIdentifier"]
                   for value in obj.values():
-                      walk(value)
+                      found = find_volume(value)
+                      if found:
+                          return found
               elif isinstance(obj, list):
                   for value in obj:
-                      walk(value)
-          walk(data)
-          ' | head -n 1)"
+                      found = find_volume(value)
+                      if found:
+                          return found
+              return None
+          volume = find_volume(data)
+          if volume:
+              print(volume)
+          ')"
             if [[ -n "$volume" ]]; then break; fi
             sleep 2
           done
