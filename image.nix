@@ -553,9 +553,13 @@ if test "$1" = "--update"; then
     hfs) /sbin/mount -uw / || exit 1 ;;
     ext4) : ;;
     apfs)
-      echo "pd-root-remount: updates are disabled on APFS for now" >&2
-      rm -f /Library/UpdateCache/pending
-      exec /sbin/launchd
+      # APFS supports the same Darwin remount interface as HFS. Keep the
+      # pending marker if remounting fails so the update can be retried after
+      # the underlying mount problem is corrected.
+      /sbin/mount -uw / || {
+        echo "pd-root-remount: cannot remount APFS root read-write; leaving update pending" >&2
+        exec /sbin/launchd
+      }
       ;;
   esac
   exec /sbin/pd-update-installer
