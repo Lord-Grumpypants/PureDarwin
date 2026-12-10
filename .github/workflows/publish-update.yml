@@ -169,8 +169,16 @@ jobs:
           data = plistlib.loads(sys.stdin.buffer.read())
           def find_volume(obj):
               if isinstance(obj, dict):
-                  if obj.get("VolumeName") == "PDROOT" and obj.get("DeviceIdentifier"):
-                      return obj["DeviceIdentifier"]
+                  # diskutil's APFS plist schema uses APFSVolumeName on
+                  # current macOS releases; older output used VolumeName.
+                  name = (
+                      obj.get("APFSVolumeName")
+                      or obj.get("VolumeName")
+                      or obj.get("Name")
+                  )
+                  device = obj.get("DeviceIdentifier")
+                  if name == "PDROOT" and device:
+                      return device
                   for value in obj.values():
                       found = find_volume(value)
                       if found:
