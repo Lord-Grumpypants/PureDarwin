@@ -36,60 +36,6 @@
 			<string>IOResources</string>
 			<key>IOResourceMatch</key>
 			<string>boot-uuid</string>
-			<key>media-match</key>
-			<dict>
-				<key>IOPropertyMatch</key>
-				<array>
-					<dict>
-						<key>Content Hint</key>
-						<string>41504653-0000-11AA-AA11-00306543ECAC</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>48465300-0000-11AA-AA11-00306543ECAC</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>426F6F74-0000-11AA-AA11-00306543ECAC</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>Apple_HFS</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>Apple_HFSX</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>Apple_Boot</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>5265636F-7665-11AA-AA11-00306543ECAC</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-					<dict>
-						<key>Content Hint</key>
-						<string>Apple_Recovery</string>
-						<key>Leaf</key>
-						<true/>
-					</dict>
-				</array>
-			</dict>
 		</dict>
 	</dict>
 	<key>OSBundleRequired</key>

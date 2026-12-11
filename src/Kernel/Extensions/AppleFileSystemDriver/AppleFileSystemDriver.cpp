@@ -58,7 +58,6 @@
 //------------------------------------------
 
 #define kClassName          "AppleFileSystemDriver"
-#define kMediaMatchKey      "media-match"
 #define kBootUUIDKey        "boot-uuid"
 #define kBootUUIDMediaKey   "boot-uuid-media"
 
@@ -395,7 +394,6 @@ AppleFileSystemDriver::start(IOService * provider)
     const char *        uuidCString;
     IOService *         resourceService;
     IORegistryEntry *   chosenEntry;
-    OSDictionary *      dict;
 
 
     DEBUG_LOG("%s[%p]::%s\n", getName(), this, __func__);
@@ -431,14 +429,9 @@ AppleFileSystemDriver::start(IOService * provider)
             }
         }
 
-        // Match IOMedia objects matching our criteria (from kext .plist)
-        dict = OSDynamicCast( OSDictionary, getProperty( kMediaMatchKey ) );
-        if (dict == 0) break;
-        
-        dict = OSDictionary::withDictionary(dict);
-        if (dict == 0) break;
-
-        matching = IOService::serviceMatching( "IOMedia", dict );
+        // Observe every IOMedia object. The notification handler performs
+        // the UUID, APFS volume-group, and filesystem filtering itself.
+        matching = IOService::serviceMatching( "IOMedia" );
         if ( matching == 0 )
             return false;
         
