@@ -239,149 +239,42 @@ AppleFileSystemDriver::readHFSUUID(IOMedia *media, void **uuidPtr)
 
 bool
 AppleFileSystemDriver::mediaNotificationHandler(
-												void * target, void * ref,
-												IOService * service,
-												IONotifier * notifier)
+    void *target, void *ref,
+    IOService *service,
+    IONotifier *notifier)
 {
-    AppleFileSystemDriver *    fs;
-    IOMedia *                  media;
-    IOReturn                   status         = kIOReturnError;
-    OSString *                 contentHint;
-    const char *               contentStr;
-    VolumeUUID	               volumeUUID;
-    OSString *                 uuidProperty;
-    uuid_t                     uuid;
-    bool                       matched        = false;
+    AppleFileSystemDriver *fs =
+        OSDynamicCast(AppleFileSystemDriver, (IOService *)target);
 
-    DEBUG_LOG("%s[%p]::%s -> '%s'\n", kClassName, target, __func__, service->getName());
+    if (fs == NULL)
+        return false;
 
-    do {
-        fs = OSDynamicCast( AppleFileSystemDriver, (IOService *)target );
-        if (fs == 0) break;
-		
-        media = OSDynamicCast( IOMedia, service );
-        if (media == 0) break;
-		
-        // i.e. does it know how big it is / have a block size
-        if ( media->isFormatted() == false )  break;
-        
-        // If the media is an AppleAPFSVolume, see if the volume group UUID match the apfs-preboot-uuid
-        if ( ( fs->_apfsPrebootUUIDString != NULL) &&
-             ( media->metaCast(APFS_VOLUME_OBJECT) != NULL ) ) {
-            OSString * group_uuidProperty;
+    IOMedia *media = OSDynamicCast(IOMedia, service);
+    if (media == NULL)
+        return false;
 
-            group_uuidProperty = OSDynamicCast( OSString, media->getProperty(kAPFSVolGroupUUIDKey) );
-            if ( ( group_uuidProperty != NULL ) &&
-                 ( group_uuidProperty->isEqualTo(fs->_apfsPrebootUUIDString) ) ) {
-                
-                // This apfs-preboot-uuid is a volume group, so stop checking
-                // other identifiers. Match only if we found the system volume.
-                uint16_t role = APFS_VOL_ROLE_NONE;
-                OSNumber * roleNumber = OSDynamicCast( OSNumber, media->getProperty(kAPFSRoleValueKey) );
-                if (roleNumber != NULL) {
-                    role = roleNumber->unsigned16BitValue();
-                }
-                VERBOSE_LOG("existing %s property matched (role = 0x%x)\n", kAPFSVolGroupUUIDKey, (unsigned int) role);
-                matched = (role == APFS_VOL_ROLE_SYSTEM);
-                break;
-            }
-        }
+    // TEMPORARY: Accept the first APFS volume without root-volume checks.
+    if (media->metaCast(APFS_VOLUME_OBJECT) == NULL)
+        return false;
 
-        // If the media already has a UUID property, try that first.
-        uuidProperty = OSDynamicCast( OSString, media->getProperty("UUID") );
-        if (uuidProperty != NULL && fs->_uuidString != NULL) {
-            // The partition scheme publishes the GPT UUID uppercase while the
-            // boot-uuid from /chosen is lowercase; compare case-insensitively.
-            const char * a = uuidProperty->getCStringNoCopy();
-            const char * b = fs->_uuidString->getCStringNoCopy();
-            if (a && b && strcasecmp(a, b) == 0) {
-                VERBOSE_LOG("existing UUID property matched (%s ~= %s)\n", a, b);
-                matched = true;
-                break;
-            }
-        }
-        
-        // only IOMedia's with content hints are interesting
-        contentHint = OSDynamicCast( OSString, media->getProperty(kIOMediaContentHintKey) );
-        if (contentHint == NULL)  break;
-        contentStr = contentHint->getCStringNoCopy();
-        if (contentStr == NULL)  break;
-        
-        // probe based on content hint
-        if ( strcmp(contentStr, "Apple_HFS" ) == 0 ||
-             strcmp(contentStr, "Apple_HFSX" ) == 0 ||
-             strcmp(contentStr, "Apple_Boot" ) == 0 ||
-             strcmp(contentStr, "Apple_Recovery" ) == 0 ||
-             strcmp(contentStr, "48465300-0000-11AA-AA11-00306543ECAC" ) == 0 ||  /* APPLE_HFS_UUID */
-             strcmp(contentStr, "426F6F74-0000-11AA-AA11-00306543ECAC" ) == 0 ||  /* APPLE_BOOT_UUID */
-             strcmp(contentStr, "5265636F-7665-11AA-AA11-00306543ECAC" ) == 0 ) { /* APPLE_RECOVERY_UUID */
-            status = readHFSUUID( media, (void **)&volumeUUID );
-        } else {
-            DEBUG_LOG("contentStr %s\n", contentStr);
-            break;
-        }
-        
-        if (status != kIOReturnSuccess) {
-            break;
-        }
-		
-        if (createUUIDFromName( kFSUUIDNamespaceSHA1,
-                                volumeUUID.bytes, kVolumeUUIDValueLength,
-                                uuid ) != kIOReturnSuccess) {
-            break;
-        }
-        
-#if VERBOSE
-        OSString *str = createStringFromUUID(uuid);
-	OSString *bsdn = OSDynamicCast(OSString,media->getProperty("BSD Name"));
-        if (str) {
-            IOLog("  UUID %s found on volume '%s' (%s)\n", str->getCStringNoCopy(),
-		    media->getName(), bsdn ? bsdn->getCStringNoCopy():"");
-            str->release();
-        }
-#endif
-        
-        if (fs->_uuid) {
-            if ( uuid_compare(uuid, fs->_uuid) == 0 ) {
-                VERBOSE_LOG("  UUID matched on volume %s\n", media->getName());
-                matched = true;
-            }
-        }
-		
-    } while (false);
+    if (OSCompareAndSwap(false, true, &fs->_matched) != true)
+        return false;
 
-    if (matched) {
-			
-        if (OSCompareAndSwap(false, true, &fs->_matched) != true) {
-            return false;
-        }
-        // prevent more notifications, if notifier is available
-        if (fs->_notifier != NULL) {
-            fs->_notifier->remove();
-            fs->_notifier = NULL;
-        }
-			
-        DEBUG_LOG("%s::%s publishing boot-uuid-media '%s'\n", kClassName, __func__, media->getName());
-        IOService::publishResource( kBootUUIDMediaKey, media );
-
-        // Now that our job is done, get rid of the matching property
-        // and kill the driver.
-        fs->getResourceService()->removeProperty( kBootUUIDKey );
-        fs->terminate( kIOServiceRequired );
-
-        // Drop the retain for asynchronous notification
-        fs->release( );
-
-        VERBOSE_LOG("%s[%p]::%s returning TRUE\n", kClassName, target, __func__);
-            
-        return true;
+    if (fs->_notifier != NULL) {
+        fs->_notifier->remove();
+        fs->_notifier = NULL;
     }
-    
-    DEBUG_LOG("%s[%p]::%s returning false\n", kClassName, target, __func__);
-#if DEBUG
-//IOSleep(5000);
-#endif
-    return false;
+
+    IOLog("TEMP: accepting APFS volume '%s' without root matching\\n",
+          media->getName());
+
+    IOService::publishResource(kBootUUIDMediaKey, media);
+
+    fs->getResourceService()->removeProperty(kBootUUIDKey);
+    fs->terminate(kIOServiceRequired);
+    fs->release();
+
+    return true;
 }
 
 //------------------------------------------
