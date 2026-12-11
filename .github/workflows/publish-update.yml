@@ -20,26 +20,19 @@ env:
   UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
 
 jobs:
-  build-x86_64:
+  build-x86_64-image:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      UPDATE_ARCH: x86_64
       UPDATE_IMAGE: nvidia-580-installer
-      PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Validate inputs
-        run: |
-          set -euo pipefail
-          test -n "$PD_UPDATE_SIGNING_KEY_B64"
-          test -n "$UPDATE_VERSION"
-      - name: Install tools
+      - name: Install image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y e2fsprogs xz-utils zstd
+          sudo apt-get install -y xz-utils zstd
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
@@ -49,19 +42,92 @@ jobs:
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
       - name: Build x86_64 image
         run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
-      - name: Mount ext4 root filesystem
+      - name: Compress image for transfer
+        run: |
+          set -euo pipefail
+          image="$(find -L result -maxdepth 1 -type f -name '*.img.zst' -print -quit)"
+          if [[ -z "$image" ]]; then
+            image="$(find -L result -maxdepth 1 -type f -name '*.img' -print -quit)"
+            test -n "$image"
+            zstd -T0 -19 --long=27 "$image" -o "$RUNNER_TEMP/puredarwin-x86_64.img.zst"
+          else
+            cp "$image" "$RUNNER_TEMP/puredarwin-x86_64.img.zst"
+          fi
+          zstd -t "$RUNNER_TEMP/puredarwin-x86_64.img.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puredarwin-x86_64-image
+          path: ${{ runner.temp }}/puredarwin-x86_64.img.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  package-x86_64:
+    needs: build-x86_64-image
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      UPDATE_ARCH: x86_64
+      PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: puredarwin-x86_64-image
+          path: ${{ runner.temp }}/image
+      - name: Install image tools
+        run: brew install zstd
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          test -n "$PD_UPDATE_SIGNING_KEY_B64"
+          test -n "$UPDATE_VERSION"
+      - name: Decompress and mount APFS root read-only
         id: rootfs
         shell: bash
         run: |
           set -euo pipefail
-          image="$(find -L result -maxdepth 1 -type f -name '*.img.zst' -print -quit)"
-          test -n "$image"
-          zstd -d "$image" -o "$RUNNER_TEMP/puredarwin.img"
-          loop="$(sudo losetup --find --show --partscan "$RUNNER_TEMP/puredarwin.img")"
-          echo "loop=$loop" >> "$GITHUB_OUTPUT"
-          sudo udevadm settle
-          sudo mkdir -p "$RUNNER_TEMP/system-root"
-          sudo mount -o rw "${loop}p2" "$RUNNER_TEMP/system-root"
+          image="$RUNNER_TEMP/image/puredarwin-x86_64.img.zst"
+          zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-x86_64.img"
+          mkdir -p "$RUNNER_TEMP/system-root"
+          disk="$(hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/puredarwin-x86_64.img" | awk '/^\/dev\/disk[0-9]+/ {print $1; exit}')"
+          test -n "$disk"
+          echo "disk=$disk" >> "$GITHUB_OUTPUT"
+          for attempt in {1..30}; do
+            volume="$(diskutil apfs list -plist | python3 -c '
+          import plistlib, sys
+          data = plistlib.loads(sys.stdin.buffer.read())
+          def find_volume(obj):
+              if isinstance(obj, dict):
+                  name = obj.get("APFSVolumeName") or obj.get("VolumeName") or obj.get("Name")
+                  device = obj.get("DeviceIdentifier")
+                  if name == "PDROOT" and device:
+                      return device
+                  for value in obj.values():
+                      found = find_volume(value)
+                      if found:
+                          return found
+              elif isinstance(obj, list):
+                  for value in obj:
+                      found = find_volume(value)
+                      if found:
+                          return found
+              return None
+          volume = find_volume(data)
+          if volume:
+              print(volume)
+          ')"
+            if [[ -n "$volume" ]]; then break; fi
+            sleep 2
+          done
+          test -n "$volume" || { echo "::error::Could not find the PDROOT APFS volume in attached x86_64 image"; diskutil apfs list; exit 1; }
+          echo "volume=$volume" >> "$GITHUB_OUTPUT"
+          diskutil mount readOnly -mountPoint "$RUNNER_TEMP/system-root" "$volume"
+          test -d "$RUNNER_TEMP/system-root/System"
+          test -d "$RUNNER_TEMP/system-root/usr"
+          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
       - name: Package and sign x86_64 update
         env:
@@ -77,17 +143,17 @@ jobs:
           openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
           openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
           cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
+          UPDATE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
           archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update.tar.xz"
-          UPDATE_BUILD="$(nix eval --raw --impure --expr '(import ./nix/version.nix).build')"
           PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" x86_64
-      - name: Unmount ext4 root filesystem
+      - name: Unmount APFS and detach image
         if: always()
         shell: bash
         run: |
-          if [[ -n "${{ steps.rootfs.outputs.loop }}" ]]; then
-            sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
-            sudo losetup -d "${{ steps.rootfs.outputs.loop }}" 2>/dev/null || true
-          fi
+          disk="${{ steps.rootfs.outputs.disk }}"
+          volume="${{ steps.rootfs.outputs.volume }}"
+          if [[ -n "$volume" ]]; then diskutil unmount "$volume" 2>/dev/null || true; fi
+          if [[ -n "$disk" ]]; then hdiutil detach "$disk" 2>/dev/null || hdiutil detach -force "$disk" 2>/dev/null || true; fi
       - uses: actions/upload-artifact@v4
         with:
           name: pd-update-x86_64
@@ -236,7 +302,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build-x86_64, package-arm64]
+    needs: [package-x86_64, package-arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
