@@ -253,8 +253,15 @@ AppleFileSystemDriver::mediaNotificationHandler(
     if (media == NULL)
         return false;
 
-    // TEMPORARY: Accept the first APFS volume without root-volume checks.
+    // Accept only APFS System-role volumes; bypass UUID and other matching checks.
     if (media->metaCast(APFS_VOLUME_OBJECT) == NULL)
+        return false;
+
+    OSNumber *roleNumber =
+        OSDynamicCast(OSNumber, media->getProperty(kAPFSRoleValueKey));
+
+    if (roleNumber == NULL ||
+        roleNumber->unsigned16BitValue() != APFS_VOL_ROLE_SYSTEM)
         return false;
 
     if (OSCompareAndSwap(false, true, &fs->_matched) != true)
@@ -265,7 +272,7 @@ AppleFileSystemDriver::mediaNotificationHandler(
         fs->_notifier = NULL;
     }
 
-    IOLog("TEMP: accepting APFS volume '%s' without root matching\\n",
+    IOLog("Accepting APFS System volume '%s' without UUID matching\\n",
           media->getName());
 
     IOService::publishResource(kBootUUIDMediaKey, media);
