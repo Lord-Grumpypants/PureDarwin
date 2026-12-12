@@ -3,7 +3,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     iig-tools.url = "github:PureDarwin/iig-tools";
     kc-tools.url = "github:PureDarwin/kc-tools/xnu-12377";
-    xnu-loader.url = "github:PureDarwin/xnu-loader/xnu-12377";
+    xnu-loader.url = "github:Lord-Grumpypants/xnu-loader/main";
     # the interim corecrypto fork, the submodule at external/corecrypto
     self.submodules = true;
     corecrypto-src = {
