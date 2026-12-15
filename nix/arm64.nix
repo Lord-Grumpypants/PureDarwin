@@ -746,6 +746,7 @@ EOF
   dockVirtArm64Build = mkArm64Build ./pkgs/apps/dock.nix ({
     librsvg = pkgs.librsvg;
     libjpeg = pkgs.libjpeg;
+    desktopPictures = pkgs.callPackage ./pkgs/apps/desktop-pictures.nix { };
     src = ../src/Userspace/Dock;
   } // argonAppDepsVirt);
   # CoreAudio and AudioToolbox, the menubar's volume control links them
