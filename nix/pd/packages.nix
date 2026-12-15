@@ -1298,10 +1298,6 @@ in
   mslc-pd = callPackage ../pkgs/gpu/mslc-pd.nix {
     clangHeaders = pkgs.llvmPackages_21.clang-unwrapped;
   };
-  sudo = callPackage ../pkgs/base/sudo.nix {
-    sudo = pkgs.sudo;
-    appleSdk = pkgs.appleSdk;
-  };
   stty = callPackage ../pkgs/base/stty.nix {
     appleSdk = pkgs.appleSdk;
   };

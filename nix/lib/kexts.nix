@@ -21,7 +21,7 @@ in
   { name = "corecrypto.kext"; dir = "corecrypto"; arches = all; kc = x86; }
   { name = "pthread.kext"; dir = "pthread"; arches = all; kc = x86; }
   { name = "amfi.kext"; dir = "amfi"; arches = all; kc = x86; }
-  { name = "Sandbox.kext"; dir = "Sandbox"; extra = [ "src/Libraries/libsandbox" ]; arches = all; kc = x86; }
+  { name = "Sandbox.kext"; dir = "Sandbox"; extra = [ "src/Libraries/libsandbox" ]; arches = all; kc = x86arm; }
   { name = "IOACPIFamily.kext"; dir = "IOACPIFamily"; headerTargets = true; target = "IOACPIFamily"; arches = x86; kc = x86; }
   { name = "PDACPIPlatform.kext"; dir = "PDACPIPlatform"; target = "PDACPIPlatform";
     headers = [ "IOACPIFamily" "AppleAPIC" "PDSPIFamily" ]; arches = x86; kc = x86; }

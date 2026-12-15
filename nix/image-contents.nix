@@ -20,7 +20,7 @@
 , imageExtraPackagesArm64Nox
 , imageExtraPackagesArm64Sc8280xp ? [ ]
 , imageExtraPackagesArm64Configd
-, sudoArm64Build ? null
+
 , iographicsBuild
 , llvmCrossBuild
 , mesaVenusWaylandBuild
@@ -839,7 +839,6 @@ let
           python migcomDarwin dsymutil libcxx-dylib libcxxabi-dylib libiconv nano xxd kc-tools-guest
           corefoundation systemConfiguration icucore libobjc;
         cctools = pd.cctools;
-        sudo = pd.sudo;
       };
       imageBuilderBuild = imageStoreMinimalBuild.override {
         extraPackages = strippedExtraPackages ++ lib.attrValues builderPackageSet;
@@ -1125,7 +1124,6 @@ let
         # became enN (wifiutil: no Wi-Fi hardware), and IPConfiguration is what runs dhcp
         # sudo: the default account is an admin with no root password to su to (image.nix sudoers)
         extraPackages = imageExtraPackagesArm64Configd ++ [ qwxFirmwareBuild adrenoFirmwareBuild ]
-          ++ lib.optional (sudoArm64Build != null) sudoArm64Build
           # the generic image's tools and libraries (toolchain, networking, gtk), then the whole argon
           # desktop, msm builds where they draw; the a690 bundles below go in after both
           ++ imageExtraPackagesArm64Sc8280xp
@@ -1257,8 +1255,6 @@ let
           pd."shared-mime-info"
           # something full-screen to run in it
           pd.ncurses pd.nano pd.fastfetchNox
-          # sudo for the admin accounts, image.nix writes sudoers and sets the setuid bit
-          pd.sudo
           # vulkan on the host gpu with PUREDARWIN_VM_VENUS=1 (venus virtio-gpu)
           pd.vulkanLoaderNox mesaVenusWaylandBuild pd."pd-metal-surface" pd.libdrmVirtgpu pd.vulkanToolsNox pd.venusTestsNox
           # the Metal demos: pdmtl and Indium tests (metal-pd), Metal.framework (metal-objc), Apple's samples
@@ -1310,7 +1306,6 @@ let
         }
         # sudo, for a single-user runtime without passwords: root, the admin group and the default user run anything as
         # anyone. The store keeps no setuid bit, so pdlinux reads the programs that run as root from /etc/pdlinux-setuid
-        cp -a ${pd.sudo}/usr/. usr/
         chmod -R u+w usr
         grep -q "^admin:" etc/group || echo 'admin:*:80:user' >> etc/group
         mkdir -p etc/sudoers.d
