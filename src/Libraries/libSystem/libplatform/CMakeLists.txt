@@ -28,7 +28,20 @@ if(PUREDARWIN_ARM64)
     # there is a no-op and nothing needs it. compiler-rt's __clear_cache calls
     # sys_icache_invalidate, which is what any JIT needs after writing code.
     set(_libplatform_cachecontrol src/cachecontrol/arm64/cache.s)
-    set(_libplatform_ucontext)
+    # memmove/memcpy, memset, bzero and memset_pattern* in 16-byte NEON moves; the generic C
+    # memmove ran a word, or a byte, an iteration. Like x86_64's,
+    # the static archive builds without -O, which the vector loops need
+    set(_libplatform_string src/string/arm64/pd_string.c)
+    set_source_files_properties(src/string/arm64/pd_string.c PROPERTIES COMPILE_OPTIONS -O2)
+    set(_libplatform_ucontext
+        src/ucontext/arm64/_ctx_start.s
+        src/ucontext/arm64/getcontext.s
+        src/ucontext/arm64/_setcontext.s
+        src/ucontext/arm64/mcontext.c
+        src/ucontext/generic/getmcontext.c
+        src/ucontext/generic/makecontext.c
+        src/ucontext/generic/setcontext.c
+        src/ucontext/generic/swapcontext.c)
 elseif(PUREDARWIN_RISCV64)
     # the OSAtomic C file is shared with arm, the fifo queue locks since there
     # is no commpage preemption free zone on riscv
@@ -186,6 +199,8 @@ set_source_files_properties(
 )
 if(PUREDARWIN_ARM64)
     set_source_files_properties(src/cachecontrol/arm64/cache.s
+        src/ucontext/arm64/_ctx_start.s src/ucontext/arm64/getcontext.s
+        src/ucontext/arm64/_setcontext.s
         PROPERTIES LANGUAGE ASM COMPILE_FLAGS "-x assembler-with-cpp")
 endif()
 if(PUREDARWIN_RISCV64)

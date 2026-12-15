@@ -7,7 +7,7 @@
     <key>CFBundleExecutable</key>
     <string>RavynHDAudio</string>
     <key>CFBundleGetInfoString</key>
-    <string>1.0.0, Copyright (C) 2026 PureDarwin Project. All rights reserved.</string>
+    <string>1.0.0, Copyright (c) 2026 The PureDarwin Project. All rights reserved.</string>
     <key>CFBundleIdentifier</key>
     <string>com.ravynos.driver.RavynHDAudio</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -45,6 +45,19 @@
             <string>RavynHDAudio</string>
             <key>IOPCIPrimaryMatch</key>
             <string>0x293E8086</string>
+            <key>IOProbeScore</key>
+            <integer>5000</integer>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+        </dict>
+        <key>RavynHDAudio-AMD</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.ravynos.driver.RavynHDAudio</string>
+            <key>IOClass</key>
+            <string>RavynHDAudio</string>
+            <key>IOPCIPrimaryMatch</key>
+            <string>0x15e31022</string>
             <key>IOProbeScore</key>
             <integer>5000</integer>
             <key>IOProviderClass</key>

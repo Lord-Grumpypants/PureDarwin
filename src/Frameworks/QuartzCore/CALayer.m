@@ -46,7 +46,14 @@ NSString * const kCAGravityTopLeft=@"topLeft";
 NSString * const kCAGravityTopRight=@"topRight";
 NSString * const kCAGravityBottomLeft=@"bottomLeft";
 NSString * const kCAGravityBottomRight=@"bottomRight";
+NSString * const kCAFillModeRemoved=@"removed";
+NSString * const kCAFillModeForwards=@"forwards";
+NSString * const kCAFillModeBackwards=@"backwards";
+NSString * const kCAFillModeBoth=@"both";
 NSString * const kCAGravityResize=@"resize";
+NSString * const kCAContentsFormatRGBA8Uint=@"RGBA8";
+NSString * const kCACornerCurveCircular=@"circular";
+NSString * const kCACornerCurveContinuous=@"continuous";
 NSString * const kCAGravityResizeAspect=@"resizeAspect";
 NSString * const kCAGravityResizeAspectFill=@"resizeAspectFill";
 NSString * const kCAFilterTrilinear=@"trilinear";
@@ -71,6 +78,19 @@ NSString * const kCAFilterTrilinear=@"trilinear";
    
    _context=context;
    [_sublayers makeObjectsPerformSelector:@selector(_setContext:) withObject:context];
+}
+
+static id lockedRead(id *slot);
+
+// the context is being freed or is dropping this tree: forget it without messaging it, its textures go with its GL state
+-(void)_contextWillGoAway:(CALayerContext *)context {
+   if(_context!=context)
+    return;
+   _context=nil;
+   [_textureId release];
+   _textureId=nil;
+   for(CALayer *layer in lockedRead(&_sublayers))
+    [layer _contextWillGoAway:context];
 }
 
 -(CALayer *)superlayer {
@@ -107,7 +127,8 @@ static id lockedRead(id *slot) {
 -(void)setSublayers:(NSArray *)sublayers {
    if(caTrace())
     fprintf(stderr,"PD-CA %p setSublayers: %lu from %s\n",self,(unsigned long)[sublayers count],caCaller(__builtin_return_address(0)));
-   NSArray *old=lockedSwap(&_sublayers,[sublayers copy]);
+   // nil empties the list but leaves it an array, so a later addSublayer: still has one to add to
+   NSArray *old=lockedSwap(&_sublayers,sublayers!=nil ? [sublayers copy] : [NSArray new]);
 
    // layers dropped here no longer point back at this one, and leave the context so their textures
    // are deleted on its next render, as removeFromSuperlayer does
@@ -153,7 +174,7 @@ static id lockedRead(id *slot) {
    if(animation==nil && ![CATransaction disableActions]){
     id action=[self actionForKey:@"position"];
     
-    if(action!=nil)
+    if(action!=nil && action!=(id)[NSNull null] && [action isKindOfClass:[CAAnimation class]])
      [self addAnimation:action forKey:@"position"];
    }
    
@@ -175,11 +196,19 @@ static id lockedRead(id *slot) {
    if(animation==nil && ![CATransaction disableActions]){
     id action=[self actionForKey:@"bounds"];
 
-    if(action!=nil)
+    if(action!=nil && action!=(id)[NSNull null] && [action isKindOfClass:[CAAnimation class]])
      [self addAnimation:action forKey:@"bounds"];
    }
    
+   CGSize oldSize=_bounds.size;
+
    _bounds=value;
+   if(!CGSizeEqualToSize(oldSize,value.size)){
+    [self resizeSublayersWithOldSize:oldSize];
+    [self setNeedsLayout];
+    if([self needsDisplayOnBoundsChange])
+     [self setNeedsDisplay];
+   }
    [self _setNeedsRender];
 }
 
@@ -219,7 +248,7 @@ static id lockedRead(id *slot) {
    if(animation==nil && ![CATransaction disableActions]){
     id action=[self actionForKey:@"opacity"];
 
-    if(action!=nil)
+    if(action!=nil && action!=(id)[NSNull null] && [action isKindOfClass:[CAAnimation class]])
      [self addAnimation:action forKey:@"opacity"];
    }
 
@@ -243,6 +272,12 @@ static id lockedRead(id *slot) {
    if(caTrace())
     fprintf(stderr,"PD-CA %p setContents: %s %p from %s\n",self,value ? object_getClassName(value) : "nil",value,caCaller(__builtin_return_address(0)));
    [lockedSwap(&_contents,[value retain]) release];
+   __atomic_add_fetch(&_contentsSeed,1,__ATOMIC_RELEASE);
+   [self _setNeedsRender];
+}
+
+// the contents object stayed the same but what it holds changed, as an IOSurface the client drew into
+-(void)setContentsChanged {
    __atomic_add_fetch(&_contentsSeed,1,__ATOMIC_RELEASE);
    [self _setNeedsRender];
 }
@@ -320,6 +355,14 @@ static id lockedRead(id *slot) {
    _contentsScale=value;
 }
 
+-(CGFloat)contentsHeadroom {
+   return _contentsHeadroom;
+}
+
+-(void)setContentsHeadroom:(CGFloat)value {
+   _contentsHeadroom=value;
+}
+
 -(NSString *)magnificationFilter {
    return _magnificationFilter;
 }
@@ -346,6 +389,11 @@ static id lockedRead(id *slot) {
 -(void)setMasksToBounds:(BOOL)value {
    _masksToBounds=value;
    [self _setNeedsRender];
+}
+
+// a layer draws its contents unflipped unless a subclass says otherwise
+-(BOOL)contentsAreFlipped {
+   return NO;
 }
 
 -(BOOL)isGeometryFlipped {
@@ -482,26 +530,37 @@ static id lockedRead(id *slot) {
 }
 
 -(void)insertSublayer:(CALayer *)layer atIndex:(unsigned)index {
-   NSMutableArray *layers=[_sublayers mutableCopy];
-
+   // held across the move: its old superlayer may own the only reference, and the list is read
+   // after the removal so a layer moving within this superlayer is not listed twice
+   [layer retain];
    [layer removeFromSuperlayer];
+   NSMutableArray *layers=[_sublayers mutableCopy];
    [layers insertObject:layer atIndex:MIN((NSUInteger)index,[layers count])];
    [self setSublayers:layers];
    [layers release];
+   [layer release];
    [self _setNeedsRender];
 }
 
 -(void)insertSublayer:(CALayer *)layer below:(CALayer *)sibling {
+   // the sibling's index is read once layer has left, in case it moves within this superlayer
+   [layer retain];
+   [layer removeFromSuperlayer];
    NSUInteger index=[_sublayers indexOfObjectIdenticalTo:sibling];
 
    [self insertSublayer:layer atIndex:index==NSNotFound ? 0 : (unsigned)index];
+   [layer release];
    [self _setNeedsRender];
 }
 
 -(void)insertSublayer:(CALayer *)layer above:(CALayer *)sibling {
+   // the sibling's index is read once layer has left, in case it moves within this superlayer
+   [layer retain];
+   [layer removeFromSuperlayer];
    NSUInteger index=[_sublayers indexOfObjectIdenticalTo:sibling];
 
    [self insertSublayer:layer atIndex:index==NSNotFound ? (unsigned)[_sublayers count] : (unsigned)index+1];
+   [layer release];
    [self _setNeedsRender];
 }
 
@@ -520,6 +579,7 @@ static id lockedRead(id *slot) {
    _minificationFilter=kCAFilterLinear;
    _magnificationFilter=kCAFilterLinear;
    _contentsScale=1.0;
+   _contentsHeadroom=1.0;
    _animations=[[NSMutableDictionary alloc] init];
    _doubleSided=YES;
    _edgeAntialiasingMask=kCALayerLeftEdge|kCALayerRightEdge|kCALayerBottomEdge|kCALayerTopEdge;
@@ -566,39 +626,75 @@ static id lockedRead(id *slot) {
 -(void)addSublayer:(CALayer *)layer {
    if(caTrace())
     fprintf(stderr,"PD-CA %p addSublayer: %s %p from %s\n",self,object_getClassName(layer),layer,caCaller(__builtin_return_address(0)));
-   [self setSublayers:[_sublayers arrayByAddingObject:layer]];
+   // a layer has one superlayer: it leaves the old one first, as on macOS
+   [layer retain];
+   if(layer->_superlayer!=nil)
+    [layer removeFromSuperlayer];
+   NSArray *children=[self sublayers];
+   [self setSublayers:children ? [children arrayByAddingObject:layer] : @[layer]];
+   [layer release];
 }
 
 -(void)replaceSublayer:(CALayer *)layer with:(CALayer *)other {
+   if([_sublayers indexOfObjectIdenticalTo:layer]==NSNotFound)
+    return;
+   // both held across the swap: setSublayers: may drop the last reference to layer, and other
+   // leaves its old superlayer first
+   [layer retain];
+   [other retain];
+   if(other->_superlayer!=nil)
+    [other removeFromSuperlayer];
    NSMutableArray *layers=[_sublayers mutableCopy];
-   NSUInteger      index=[_sublayers indexOfObjectIdenticalTo:layer];
-   
-   [layers replaceObjectAtIndex:index withObject:other];
-   
-   [self setSublayers:layers];
+   NSUInteger      index=[layers indexOfObjectIdenticalTo:layer];
+
+   if(index!=NSNotFound){
+    [layers replaceObjectAtIndex:index withObject:other];
+    [self setSublayers:layers];
+   }
    [layers release];
-   
-   layer->_superlayer=nil;
+   [other release];
+   [layer release];
    [self _setNeedsRender];
 }
 
 -(void)display {
    if([_delegate respondsToSelector:@selector(displayLayer:)])
     [_delegate displayLayer:self];
-   else {
-#if 0
-
-
-#warning create bitmap context
-
-    [self drawInContext:context];
-    _contents=image;
-    [self setContents:image];
-#endif
-}
+   else if(_bounds.size.width>0 && _bounds.size.height>0 &&
+           ([_delegate respondsToSelector:@selector(drawLayer:inContext:)] ||
+            [self methodForSelector:@selector(drawInContext:)] != [CALayer instanceMethodForSelector:@selector(drawInContext:)])){
+    CGFloat scale=_contentsScale>0 ? _contentsScale : 1.0;
+    size_t w=(size_t)ceil(_bounds.size.width*scale);
+    size_t h=(size_t)ceil(_bounds.size.height*scale);
+    if(w>0 && h>0){
+     CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+     CGContextRef ctx=CGBitmapContextCreate(NULL,w,h,8,w*4,cs,kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Host);
+     CGColorSpaceRelease(cs);
+     if(ctx){
+      if(_geometryFlipped){
+       CGContextTranslateCTM(ctx,0,h);
+       CGContextScaleCTM(ctx,scale,-scale);
+      } else {
+       CGContextScaleCTM(ctx,scale,scale);
+      }
+      CGContextTranslateCTM(ctx,-_bounds.origin.x,-_bounds.origin.y);
+      [self drawInContext:ctx];
+      CGImageRef img=CGBitmapContextCreateImage(ctx);
+      if(img){
+       [self setContents:(id)img];
+       CGImageRelease(img);
+      }
+      CGContextRelease(ctx);
+     }
+    }
+   }
 }
 
 -(void)displayIfNeeded {
+   if(_needsDisplay){
+    _needsDisplay=NO;
+    [self display];
+   }
 }
 
 -(void)drawInContext:(CGContextRef)context {
@@ -611,9 +707,12 @@ static id lockedRead(id *slot) {
 }
 
 -(void)removeFromSuperlayer {
+   // the superlayer may hold the last reference, and this still writes to self afterwards
+   [self retain];
    [_superlayer _removeSublayer:self];
    _superlayer=nil;
    [self _setContext:nil];
+   [self release];
 }
 
 // a change shows on the next pass of whatever presents the context
@@ -678,10 +777,12 @@ static id lockedRead(id *slot) {
 
 -(void)setNeedsDisplay {
    _needsDisplay=YES;
+   [self _setNeedsRender];
 }
 
 -(void)setNeedsDisplayInRect:(CGRect)rect {
    _needsDisplay=YES;
+   [self _setNeedsRender];
 }
 
 -(void)addAnimation:(CAAnimation *)animation forKey:(NSString *)key {
@@ -720,6 +821,23 @@ static id lockedRead(id *slot) {
 }
 
 -(id <CAAction>)actionForKey:(NSString *)key {
+   if([_delegate respondsToSelector:@selector(actionForLayer:forKey:)]){
+    id action=[_delegate actionForLayer:self forKey:key];
+
+    if(action==(id)[NSNull null])
+     return nil;
+    if(action!=nil)
+     return action;
+   }
+   NSDictionary *actions=[self actions];
+   if(actions!=nil){
+    id action=[actions objectForKey:key];
+
+    if(action==(id)[NSNull null])
+     return nil;
+    if(action!=nil)
+     return action;
+   }
    CABasicAnimation *basic=[CABasicAnimation animationWithKeyPath:key];
    
    [basic setFromValue:[self valueForKey:key]];

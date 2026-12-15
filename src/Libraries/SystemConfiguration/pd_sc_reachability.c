@@ -14,7 +14,7 @@
  * (__SCNetworkReachabilityRank), and a system with no on-demand VPN never sets
  * the latter.
  *
- * Name-based reachability still returns NULL - see the comment further down.
+ * Name targets resolve on demand before the same route check.
  */
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -37,6 +38,7 @@
  */
 #define PD_REACH_ADDRESS	CFSTR("pd-remote-address")
 #define PD_REACH_IFINDEX	CFSTR("pd-interface-index")
+#define PD_REACH_NODE	CFSTR("pd-node-name")
 
 /* A nameserver address may carry port 0; connect(2) wants a usable port. */
 #define PD_REACH_FALLBACK_PORT	53
@@ -231,9 +233,36 @@ SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target,
 		*flags = 0;
 	}
 
-	/* Targets from SCNetworkReachabilityCreateWithName are never created. */
 	if ((dict == NULL) || (CFGetTypeID(dict) != CFDictionaryGetTypeID())) {
 		return FALSE;
+	}
+
+	CFDataRef node = CFDictionaryGetValue(dict, PD_REACH_NODE);
+	if (isA_CFData(node)) {
+		CFIndex name_len = CFDataGetLength(node);
+		const char *name = (const char *)CFDataGetBytePtr(node);
+		if (name_len <= 1 || name[name_len - 1] != '\0')
+			return FALSE;
+		struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM };
+		struct addrinfo *addresses = NULL;
+		int error = getaddrinfo(name, "53", &hints, &addresses);
+		if (error != 0) {
+			return error == EAI_NONAME || error == EAI_NODATA;
+		}
+		for (struct addrinfo *entry = addresses; entry != NULL; entry = entry->ai_next) {
+			sock = socket(entry->ai_family, SOCK_DGRAM, 0);
+			if (sock < 0)
+				continue;
+			reachable = connect(sock, entry->ai_addr, entry->ai_addrlen) == 0;
+			close(sock);
+			if (reachable) {
+				if (flags != NULL)
+					*flags = kSCNetworkReachabilityFlagsReachable;
+				break;
+			}
+		}
+		freeaddrinfo(addresses);
+		return TRUE;
 	}
 
 	addrData = CFDictionaryGetValue(dict, PD_REACH_ADDRESS);
@@ -257,11 +286,18 @@ SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target,
 	/* Scoped resolvers must be judged on their own interface, not the default route. */
 	if (if_index != 0) {
 #if defined(IP_BOUND_IF) && defined(IPV6_BOUND_IF)
-		if (ss.ss_family == AF_INET) {
-			(void)setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &if_index, sizeof(if_index));
-		} else {
-			(void)setsockopt(sock, IPPROTO_IPV6, IPV6_BOUND_IF, &if_index, sizeof(if_index));
+		int level = ss.ss_family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+		int option = ss.ss_family == AF_INET ? IP_BOUND_IF : IPV6_BOUND_IF;
+
+		if (setsockopt(sock, level, option, &if_index, sizeof(if_index)) != 0) {
+			int error = errno;
+
+			(void)close(sock);
+			return error == ENXIO; // The interface disappeared after target creation.
 		}
+#else
+		(void)close(sock);
+		return FALSE;
 #endif
 	}
 
@@ -276,20 +312,22 @@ SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target,
 	return TRUE;
 }
 
-/*
- * The remaining entry points exist for IPConfiguration's stf.c (6to4), which
- * resolves a relay hostname and watches it for changes. That needs a resolver
- * rather than a route lookup, so creating a target still fails, and stf.c
- * checks: stf_set_relay_hostname() treats a NULL target as "cannot resolve the
- * relay" and leaves the 6to4 service unconfigured. 6to4 is a deprecated IPv6
- * transition mechanism; nothing else in the tree asks for these.
- */
 SCNetworkReachabilityRef
 SCNetworkReachabilityCreateWithName(CFAllocatorRef allocator, const char *nodename)
 {
-	(void)allocator;
-	(void)nodename;
-	return NULL;
+	if (nodename == NULL || *nodename == '\0')
+		return NULL;
+
+	CFDataRef name = CFDataCreate(allocator, (const UInt8 *)nodename, strlen(nodename) + 1);
+	if (name == NULL)
+		return NULL;
+	const void *key = PD_REACH_NODE;
+	const void *value = name;
+	CFDictionaryRef target = CFDictionaryCreate(allocator, &key, &value, 1,
+						    &kCFTypeDictionaryKeyCallBacks,
+						    &kCFTypeDictionaryValueCallBacks);
+	CFRelease(name);
+	return (SCNetworkReachabilityRef)target;
 }
 
 CFArrayRef
@@ -303,45 +341,38 @@ SCNetworkReachabilityCopyResolvedAddress(SCNetworkReachabilityRef target, int *e
 }
 
 /*
- * No change notifications: reachability here is evaluated on demand, and there
- * is no route-monitoring engine behind it to drive a callback.
+ * No route-monitoring engine drives a callback, so none ever fires, but
+ * registering and scheduling succeed as on macOS: monitors such as a browser's
+ * network link service refuse to start when they fail.
  */
 Boolean
 SCNetworkReachabilitySetCallback(SCNetworkReachabilityRef target,
 				 SCNetworkReachabilityCallBack callout,
 				 SCNetworkReachabilityContext *context)
 {
-	(void)target;
 	(void)callout;
 	(void)context;
-	return FALSE;
+	return (target != NULL);
 }
 
 Boolean
 SCNetworkReachabilityScheduleWithRunLoop(SCNetworkReachabilityRef target,
 					 CFRunLoopRef runLoop, CFStringRef runLoopMode)
 {
-	(void)target;
-	(void)runLoop;
-	(void)runLoopMode;
-	return FALSE;
+	return (target != NULL && runLoop != NULL && runLoopMode != NULL);
 }
 
 Boolean
 SCNetworkReachabilityUnscheduleFromRunLoop(SCNetworkReachabilityRef target,
 					   CFRunLoopRef runLoop, CFStringRef runLoopMode)
 {
-	(void)target;
-	(void)runLoop;
-	(void)runLoopMode;
-	return FALSE;
+	return (target != NULL && runLoop != NULL && runLoopMode != NULL);
 }
 
-// a NULL queue unschedules, which always succeeds
 Boolean
 SCNetworkReachabilitySetDispatchQueue(SCNetworkReachabilityRef target,
 				      dispatch_queue_t queue)
 {
-	(void)target;
-	return (queue == NULL);
+	(void)queue;
+	return (target != NULL);
 }

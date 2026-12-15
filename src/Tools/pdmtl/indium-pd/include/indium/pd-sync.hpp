@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 // indium-pd's hooks for Metal's synchronisation objects, which Indium's interface has no words for. A command
 // buffer runs its work in order on the device's thread, so an event signal or wait is one more step in that order
 #pragma once
@@ -18,6 +19,8 @@ namespace IndiumPD {
 	// a render encoder's store action for a colour attachment (its index), the depth or the stencil one
 	constexpr int storeDepth = -1, storeStencil = -2;
 	void setStoreAction(std::shared_ptr<Indium::RenderCommandEncoder> encoder, int attachment, Indium::StoreAction action);
+	// the attributeStride of a vertex buffer bind, used where the layout stride is MTLBufferLayoutStrideDynamic
+	void setVertexStride(std::shared_ptr<Indium::RenderCommandEncoder> encoder, size_t stride, size_t index);
 
 	// placement heaps: one arena range, with buffers and textures placed at offsets in it (aliasing each other)
 	std::shared_ptr<void> newArenaRange(size_t size);

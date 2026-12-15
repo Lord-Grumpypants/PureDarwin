@@ -270,7 +270,8 @@ struct qwx_xfer_data {
 	struct mbuf	*m;
 };
 
-#define QWX_PCI_XFER_MAX_DATA_SIZE	0xffff
+// openbsd's 0xffff is no xnu cluster size. 16 KiB, the largest, holds any QMI message
+#define QWX_PCI_XFER_MAX_DATA_SIZE	(16 * 1024)
 #define QWX_PCI_XFER_RING_MAX_ELEMENTS	64
 
 struct qwx_pci_xfer_ring {
@@ -1580,12 +1581,13 @@ qwx_pcic_ext_irq_enable(struct qwx_softc *sc)
 void
 qwx_pcic_ce_irq_enable(struct qwx_softc *sc, uint16_t ce_id)
 {
-	/* In case of one MSI vector, we handle irq enable/disable in a
-	 * uniform way since we only have one irq
+	/*
+	 * With one MSI vector there is no per-pipe irq to unmask, but
+	 * qwx_ce_intr() services only pipes set in msi_ce_irqmask, so the
+	 * pipe is marked here either way. Returning early for one vector
+	 * left every pipe unserviced: CE completions came only from
+	 * qwx_htc_wait_target()'s poll and HTT connect timed out
 	 */
-	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
-		return;
-
 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
 	sc->msi_ce_irqmask |= (1U << ce_id);
 }
@@ -1593,12 +1595,7 @@ qwx_pcic_ce_irq_enable(struct qwx_softc *sc, uint16_t ce_id)
 void
 qwx_pcic_ce_irq_disable(struct qwx_softc *sc, uint16_t ce_id)
 {
-	/* In case of one MSI vector, we handle irq enable/disable in a
-	 * uniform way since we only have one irq
-	 */
-	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
-		return;
-
+	/* the mask is qwx_ce_intr()'s gate for one vector too, see enable */
 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
 	sc->msi_ce_irqmask &= ~(1U << ce_id);
 }
@@ -4075,6 +4072,12 @@ qwx_pci_intr_data_event_tx(struct qwx_pci_softc *psc, struct qwx_mhi_ring_elemen
 
 			qwx_mhi_ring_doorbell(sc, ring->db_addr, ring->wp);
 		}
+		break;
+	case MHI_EV_CC_OVERFLOW:
+		// a message past the 16 KiB buffer, which openbsd's 0xffff would have held
+		printf("%s: channel %u message overflowed the %d byte "
+		    "transfer buffer, dropped\n", __func__, chid,
+		    QWX_PCI_XFER_MAX_DATA_SIZE);
 		break;
 	default:
 		printf("%s: unhandled event code 0x%x\n",

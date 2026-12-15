@@ -21,6 +21,9 @@ uint32_t notify_get_state(int token, uint64_t *state64);
 uint32_t notify_cancel(int token);
 #endif
 #import "SettingsData.h"
+#include "amdgpu_ids.h"
+#include "pdsys.h"
+#include <errno.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <sys/mount.h>
@@ -51,6 +54,9 @@ void PDSetPref(NSString *domain, NSString *key, id value)
 {
     CFPreferencesSetAppValue((CFStringRef)key, (CFPropertyListRef)value, (CFStringRef)domain);
     CFPreferencesAppSynchronize((CFStringRef)domain);
+    // the Dock re-reads its prefs only when told
+    if ([domain isEqualToString:PDDockDomain])
+        notify_post("org.puredarwin.Dock.prefs");
 }
 
 id PDGlobalPref(NSString *key)
@@ -100,7 +106,8 @@ static NSDictionary *systemVersion(void)
 
 NSString *PDSystemVersion(void)
 {
-    return systemVersion()[@"ProductVersion"] ?: @"?";
+    // PureDarwin's own version, ProductVersion is the macOS version applications check
+    return systemVersion()[@"ProductUserVisibleVersion"] ?: systemVersion()[@"ProductVersion"] ?: @"?";
 }
 
 NSString *PDProductName(void)
@@ -223,6 +230,16 @@ static void eachService(const char *cls, void (^visit)(io_service_t))
     IOObjectRelease(iter);
 }
 
+// an AMD gpu's marketing name from libdrm's list, by device and revision id: amdgpu sets no model
+static NSString *amdName(io_service_t d)
+{
+    char name[128];
+
+    if (!pd_amdgpu_name(NULL, wordProperty(d, "device-id") & 0xffff, wordProperty(d, "revision-id") & 0xff, name, sizeof(name)))
+        return nil;
+    return [NSString stringWithUTF8String:name];
+}
+
 NSString *PDGraphics(void)
 {
     __block NSString *result = nil;
@@ -238,7 +255,7 @@ NSString *PDGraphics(void)
             return;
         }
         switch (wordProperty(d, "vendor-id") & 0xffff) {
-            case 0x1002: result = @"AMD Radeon"; break;
+            case 0x1002: result = amdName(d) ?: @"AMD Radeon"; break;
             case 0x10de: result = @"NVIDIA"; break;
             case 0x8086: result = @"Intel Graphics"; break;
             case 0x1af4: result = @"Virtio GPU"; break;
@@ -546,7 +563,7 @@ static int run(NSArray *argv)
 
 static NSString * const PDArgonConf = @"/Library/Preferences/org.puredarwin.argon.conf";
 
-// a pci gpu's name from its registry model, or the vendor's
+// a pci gpu's name from its registry model, libdrm's list for AMD, or the vendor's with the device id
 static NSString *gpuName(unsigned vendor, unsigned device)
 {
     __block NSString *name = nil;
@@ -554,8 +571,12 @@ static NSString *gpuName(unsigned vendor, unsigned device)
     eachService("IOPCIDevice", ^(io_service_t d) {
         uint32_t ids = wordProperty(d, "vendor-id"), dev = wordProperty(d, "device-id");
 
-        if (name == nil && (ids & 0xffff) == vendor && (dev & 0xffff) == device && [stringProperty(d, "model") length] > 0)
+        if (name != nil || (ids & 0xffff) != vendor || (dev & 0xffff) != device)
+            return;
+        if ([stringProperty(d, "model") length] > 0)
             name = stringProperty(d, "model");
+        else if (vendor == 0x1002)
+            name = amdName(d);
     });
     if (name != nil)
         return name;
@@ -622,9 +643,13 @@ NSString *PDRenderChoice(void)
     return value;
 }
 
-BOOL PDSetRenderChoice(NSString *value)
+// the GPU= line, written as the user when they may, else EACCES: then PDSetRenderChoiceAsAdmin asks
+int PDSetRenderChoice(NSString *value)
 {
     NSMutableArray *keep = [NSMutableArray array];
+    NSString *dir = [PDArgonConf stringByDeletingLastPathComponent];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL ok;
 
     for (NSString *line in argonLines()) {
         if ([line length] > 0 && ![line hasPrefix:@"GPU="])
@@ -632,13 +657,22 @@ BOOL PDSetRenderChoice(NSString *value)
     }
     if (![value isEqualToString:@"auto"])
         [keep addObject:[@"GPU=" stringByAppendingString:value]];
-    [[NSFileManager defaultManager] createDirectoryAtPath:[PDArgonConf stringByDeletingLastPathComponent]
-                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    // the file is replaced or removed, both change the folder
+    if (access([dir fileSystemRepresentation], W_OK) != 0)
+        return errno == ENOENT ? ENOENT : EACCES;
     if ([keep count] == 0)
-        return [[NSFileManager defaultManager] removeItemAtPath:PDArgonConf error:NULL] ||
-               ![[NSFileManager defaultManager] fileExistsAtPath:PDArgonConf];
-    return [[[keep componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:PDArgonConf atomically:YES
+        ok = [fm removeItemAtPath:PDArgonConf error:NULL] || ![fm fileExistsAtPath:PDArgonConf];
+    else
+        ok = [[[keep componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:PDArgonConf atomically:YES
                                                                                      encoding:NSUTF8StringEncoding error:NULL];
+    return ok ? 0 : EIO;
+}
+
+// the same through the root settings helper, after an administrator's password (the SecurityAgent dialog)
+int PDSetRenderChoiceAsAdmin(NSString *value)
+{
+    return pdsys_set([PDArgonConf fileSystemRepresentation], "GPU", [value UTF8String]);
 }
 
 static pid_t processID(const char *comm)

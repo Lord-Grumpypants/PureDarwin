@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 {
   # Directories published wholesale (*.h).
   dirs = [
@@ -14,6 +15,11 @@
     "apple/base/SecBasePriv.h"
     "apple/base/SecRandom.h"
     "apple/cssm/certextensions.h"
+    "apple/OSX/libsecurity_ssl/lib/SecureTransport.h"
+    "apple/protocol/SecProtocolMetadata.h"
+    "apple/protocol/SecProtocolObject.h"
+    "apple/protocol/SecProtocolOptions.h"
+    "apple/protocol/SecProtocolTypes.h"
     "apple/sectask/SecTask.h"
     "apple/sectask/SecTaskPriv.h"
     "apple/sectask/SecEntitlements.h"
@@ -38,5 +44,6 @@
     "apple/OSX/libsecurity_keychain/lib/SecKeychain.h"
     "apple/OSX/libsecurity_keychain/lib/SecKeychainItem.h"
     "apple/OSX/libsecurity_keychain/lib/SecTrustedApplication.h"
+    "apple/OSX/libsecurity_ssl/lib/CipherSuite.h"
   ];
 }

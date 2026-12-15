@@ -140,16 +140,16 @@
         "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1797037914,
-        "narHash": "sha256-tOzn0avupf+UaKSJSmdqr5B1xBVIYJ8jhuj6fe9d0o4=",
-        "owner": "Lord-Grumpypants",
+        "lastModified": 1797228609,
+        "narHash": "sha256-FL5+7VjCwjg2/yuuGAIZwm05V68JcEI1jTO9L1NStYQ=",
+        "owner": "PureDarwin",
         "repo": "xnu-loader",
-        "rev": "8f921e873699df27a8851d1a26ac9843b2962939",
+        "rev": "69ae6c8d40c9807e5d0dca16f46806cd0abb3929",
         "type": "github"
       },
       "original": {
-        "owner": "Lord-Grumpypants",
-        "ref": "main",
+        "owner": "PureDarwin",
+        "ref": "xnu-12377",
         "repo": "xnu-loader",
         "type": "github"
       }

@@ -15,6 +15,10 @@
 
 # dtrace(1) and libdtrace from Apple's dtrace-413, CDDL with some APSL files, kept as their own component.
 # Built without CoreSymbolication, as Apple's dtrace_host configuration is. libdwarf and ctfconvert are not built.
+let
+  # the pid provider's instruction decoding: x86's disassembler, or arm64's fixed width words
+  isa = if lib.hasPrefix "arm64" targetTriple then "arm64" else "i386";
+in
 stdenv.mkDerivation {
   pname = "puredarwin-dtrace";
   version = "413";
@@ -42,17 +46,20 @@ stdenv.mkDerivation {
     flex -l -o gen/dt_lex.c lib/libdtrace/common/dt_lex.l
 
     INCS="-I$PDLS/libsystem_kernel/private_include -I$PDLS/libc -I$PDLS/pthread/private -I$PDLS/libplatform/private \
-      -Ilib/libdtrace/common -Ilib/libdtrace/apple -Ilib/libdtrace/i386 -Ilib/libctf/common -Ilib/libelf -Ilib/libproc \
+      -Ilib/libdtrace/common -Ilib/libdtrace/apple -Ilib/libdtrace/${isa} -Ilib/libctf/common -Ilib/libelf -Ilib/libproc \
       -Icompat/opensolaris -Icompat/opensolaris/sys -Iinclude -Igen -Icompat \
       -I${libSystem}/usr/include -I${corefoundation}/include"
     CFLAGS="-include pd/pd_dtrace_prefix.h -isysroot $SDK -F$SDK/System/Library/Frameworks -O2 -std=gnu11 \
-      -DNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 $INCS -w"
+      -DNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DDTRACE_USE_CORESYMBOLICATION=1 -Ipd $INCS -w"
 
     for f in lib/libelf/*.c lib/libctf/common/*.c lib/libproc/*.c lib/libdtrace/common/*.c \
-             lib/libdtrace/apple/*.c lib/libdtrace/i386/*.c gen/dt_grammar.c gen/dt_lex.c \
-             compat/opensolaris/darwin_shim.c cmd/dtrace/dtrace.c; do
+             $(ls lib/libdtrace/apple/*.c | grep -v dt_module_apple) lib/libdtrace/${isa}/*.c gen/dt_grammar.c gen/dt_lex.c \
+             compat/opensolaris/darwin_shim.c pd/pd_symbolication.c cmd/dtrace/dtrace.c; do
       $CC $CFLAGS -c $f -o obj/$(basename $f .c).o
     done
+    # kernel symbols come from the kernel itself, dtrace_kernel_symbol_mode, not a symbolicator
+    $CC ''${CFLAGS/-DDTRACE_USE_CORESYMBOLICATION=1/-DDTRACE_USE_CORESYMBOLICATION=0} \
+      -c lib/libdtrace/apple/dt_module_apple.c -o obj/dt_module_apple.o
     $CXX ''${CFLAGS/-std=gnu11/-std=gnu++14} -c lib/libdtrace/apple/dt_ld.cpp -o obj/dt_ld.o
 
     LDF="-isysroot $SDK -fuse-ld=${nativeLd}/bin/ld -nostdlib -Wl,-Z \
@@ -72,8 +79,6 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out/usr/sbin $out/usr/lib $out/usr/share/man/man1 $out/usr/share/licenses/dtrace
-    mkdir -p $out/usr/lib/dtrace
-    cp pd/pd_user_types.d $out/usr/lib/dtrace/
     cp dtrace $out/usr/sbin/dtrace
     cp libdtrace.dylib $out/usr/lib/libdtrace.dylib
     cp cmd/dtrace/dtrace.1 $out/usr/share/man/man1/

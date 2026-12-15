@@ -22,6 +22,7 @@
  * IN THE SOFTWARE.
  */
 
+#import "NSWindowMenuBar.h"
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
@@ -32,6 +33,7 @@
 #import <AppKit/NSDockTile.h>
 #import <CoreGraphics/CGDirectDisplay.h>
 #import <Onyx2D/O2Surface.h>
+#import <Onyx2D/O2Context_gles.h>
 #import <Onyx2D/O2GraphicsState.h>
 #import <AppKit/NSWindow.h>
 #import <AppKit/NSColorSpace.h>
@@ -88,6 +90,12 @@
 // set while the pointer is over the resize band, so leaving it hands the cursor back
 static char resizeBandKey;
 #import "O2Context_builtin_FT.h"
+#import <AppKit/NSInterfaceTheme.h>
+
+// the title bar and toolbar height of a full size window, NSThemeFrame.m
+@interface NSThemeFrame (PDSheetPlacement)
+-(CGFloat)_titlebarHeight;
+@end
 
 
 NSString * const NSWindowDidBecomeKeyNotification=@"NSWindowDidBecomeKeyNotification";
@@ -121,7 +129,7 @@ NSString * const NSWindowAnimatingNotification=@"NSWindowAnimatingNotification";
 NSString * const NSWindowDidAnimateNotification=@"NSWindowDidAnimateNotification";
 
 // All measurements in pixel. Keep in sync with WSWindowRecord!!
-const float WSWindowTitleHeight = 32;
+const float WSWindowTitleHeight = 28;
 const float WSWindowEdgePad = 2;
 
 @interface NSToolbar (NSToolbar_privateForWindow)
@@ -142,6 +150,7 @@ const float WSWindowEdgePad = 2;
 -(void)_setKeyWindow:(NSWindow *)window;
 -(void)_menuBarActivateWindow:(NSWindow *)window;
 -(void)_serverFocusWindow:(NSWindow *)window gained:(BOOL)gained;
+-(void)_displayAllWindowsIfNeeded;
 @end
 
 @interface _NSKeyViewPosition : NSObject {
@@ -214,19 +223,35 @@ const float WSWindowEdgePad = 2;
 }
 
 // a full-size content view runs under the title bar, so frame and content are the same rect
-+(NSRect)frameRectForContentRect:(NSRect)contentRect styleMask:(unsigned)styleMask {
-   if(styleMask & NSFullSizeContentViewWindowMask)
+// a sheet has no title bar, so it is the same
+NSRect PDFrameRectForContentRectBorder(NSRect contentRect,NSWindowStyleMask styleMask) {
+   if(styleMask & (NSFullSizeContentViewWindowMask|NSDocModalWindowMask))
     return contentRect;
    return CGOutsetRectForNativeWindowBorder(contentRect,styleMask);
 }
 
-+(NSRect)contentRectForFrameRect:(NSRect)frameRect styleMask:(unsigned)styleMask {
-   if(styleMask & NSFullSizeContentViewWindowMask)
+NSRect PDContentRectForFrameRectBorder(NSRect frameRect,NSWindowStyleMask styleMask) {
+   if(styleMask & (NSFullSizeContentViewWindowMask|NSDocModalWindowMask))
     return frameRect;
    return CGInsetRectForNativeWindowBorder(frameRect,styleMask);
 }
 
-+(CGFloat)minFrameWidthWithTitle:(NSString *)title styleMask:(unsigned)styleMask {
+// a window of this class and style gets the in-window menu strip, so its content sits below it
++(NSRect)frameRectForContentRect:(NSRect)contentRect styleMask:(NSWindowStyleMask)styleMask {
+   NSRect result=PDFrameRectForContentRectBorder(contentRect,styleMask);
+
+   result.size.height+=PDMenuStripExtraForStyle(self,styleMask,PDThemeMetric(@"windowTitleBarHeight"));
+   return result;
+}
+
++(NSRect)contentRectForFrameRect:(NSRect)frameRect styleMask:(NSWindowStyleMask)styleMask {
+   NSRect result=PDContentRectForFrameRectBorder(frameRect,styleMask);
+
+   result.size.height-=PDMenuStripExtraForStyle(self,styleMask,PDThemeMetric(@"windowTitleBarHeight"));
+   return result;
+}
+
++(CGFloat)minFrameWidthWithTitle:(NSString *)title styleMask:(NSWindowStyleMask)styleMask {
    NSUnimplementedMethod();
    return 0;
 }
@@ -297,14 +322,33 @@ static BOOL _allowsAutomaticWindowTabbing=YES;
    return self;
 }
 
--initWithContentRect:(NSRect)contentRect styleMask:(unsigned int)styleMask backing:(unsigned)backing defer:(BOOL)defer screen:(NSScreen *)screen {
+// the screen a frame covers most, the main one when it is on none of them
+static NSScreen *PDScreenForFrame(NSRect frame) {
+   NSScreen *result=nil;
+   CGFloat   most=0;
+
+   for(NSScreen *check in [NSScreen screens]){
+    NSRect intersect=NSIntersectionRect([check frame],frame);
+
+    if(intersect.size.width*intersect.size.height>most){
+     most=intersect.size.width*intersect.size.height;
+     result=check;
+    }
+   }
+   return result!=nil ? result : [NSScreen mainScreen];
+}
+
+-initWithContentRect:(NSRect)contentRect styleMask:(unsigned int)styleMask backing:(NSBackingStoreType)backing defer:(BOOL)defer screen:(NSScreen *)screen {
     NSRect backgroundFrame;
     NSRect contentViewFrame;
 
     _number = (int)self;
     _styleMask=styleMask;
+    // as on macOS a given screen's rectangle is relative to that screen's bottom left
+    if(screen!=nil)
+     contentRect=NSOffsetRect(contentRect,NSMinX([screen frame]),NSMinY([screen frame]));
     _frame=[self frameRectForContentRect:contentRect];
-    _frame=[self constrainFrameRect: _frame toScreen: [NSScreen mainScreen]];
+    _frame=[self constrainFrameRect: _frame toScreen: screen!=nil ? screen : PDScreenForFrame(_frame)];
     _level=NSNormalWindowLevel;
     struct wsRPCWindow data = {
         { kWSWindowCreate, sizeof(struct wsRPCWindow) - sizeof(struct wsRPCBase) },
@@ -348,6 +392,7 @@ static BOOL _allowsAutomaticWindowTabbing=YES;
    [_contentView setAutoresizingMask:NSViewWidthSizable|NSViewHeightSizable];
 
    _backgroundColor=[[NSColor windowBackgroundColor] copy];
+   _alphaValue=1.0;
 
    _delegate=nil;
    _firstResponder=self;
@@ -416,7 +461,7 @@ static BOOL _allowsAutomaticWindowTabbing=YES;
 }
 
 // FIX, relocate contentRect
--initWithContentRect:(NSRect)contentRect styleMask:(unsigned)styleMask backing:(unsigned)backing defer:(BOOL)defer {
+-initWithContentRect:(NSRect)contentRect styleMask:(NSWindowStyleMask)styleMask backing:(NSBackingStoreType)backing defer:(BOOL)defer {
    return [self initWithContentRect:contentRect styleMask:styleMask backing:backing defer:defer screen:nil];
 }
 
@@ -514,7 +559,7 @@ static BOOL _allowsAutomaticWindowTabbing=YES;
                 width:pixelsWide height:pixelsHigh
                 bitsPerComponent:8 bytesPerRow:4*pixelsWide colorSpace:colorSpace
                 bitmapInfo:kO2BitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst];
-        _context = [[O2Context_builtin_FT alloc] initWithSurface:surface flipped:NO];
+        _context = [[O2WindowContextClass([O2Context_builtin_FT class]) alloc] initWithSurface:surface flipped:NO];
         // a new backing store holds nothing the window server has seen
         _damageFull = YES;
         // the context keeps its own references, without these every window leaked its surface
@@ -526,7 +571,10 @@ static BOOL _allowsAutomaticWindowTabbing=YES;
          * zeroed isa when it drains. */
         NSGraphicsContext *gc =
             [NSGraphicsContext graphicsContextWithGraphicsPort:_context flipped:NO];
-        [NSGraphicsContext setCurrentContext:gc];
+        /* Only when nothing is current: a window made while another one draws, such as the cache behind an
+         * NSImage lockFocus inside a drawRect:, otherwise took over the rest of that drawing. */
+        if([NSGraphicsContext currentContext] == nil)
+            [NSGraphicsContext setCurrentContext:gc];
         NSValue *key = [NSValue valueWithPointer:[NSThread currentThread]];
         [_threadToContext setObject:gc forKey:key];
     }
@@ -1079,9 +1127,14 @@ static BOOL _inServerConfigure;
        newFrame.size.height = MAX(NSHeight(newFrame), [self minSize].height);
     }
 
+    if (getenv("PD_EVENT_TRACE"))
+       fprintf(stderr,"PD-EVENT setFrame limits min %gx%g max %gx%g\n",[self minSize].width,[self minSize].height,[self maxSize].width,[self maxSize].height);
+    // a limit of zero or less is no limit
     if (NSEqualSizes([self maxSize], NSMakeSize(FLT_MAX, FLT_MAX)) == NO) {
-       newFrame.size.width = MIN(NSWidth(newFrame), [self maxSize].width);
-       newFrame.size.height = MIN(NSHeight(newFrame), [self maxSize].height);
+       if ([self maxSize].width > 0)
+          newFrame.size.width = MIN(NSWidth(newFrame), [self maxSize].width);
+       if ([self maxSize].height > 0)
+          newFrame.size.height = MIN(NSHeight(newFrame), [self maxSize].height);
     }
 
     BOOL didSize=NSEqualSizes(newFrame.size,_frame.size)?NO:YES;
@@ -1106,8 +1159,10 @@ static BOOL _inServerConfigure;
     }
 
     // Sync WS to our new geometry & position before redisplaying
-    if(tellWS)
+    if(tellWS){
+        [self _pdRememberSentSize:_frame.size];
         [self _updateWSState];
+    }
 
     // If you setFrame:display:YES before rearranging views with only setFrame:
     // calls (which do not mark the view for display) Cocoa will properly
@@ -1226,6 +1281,17 @@ static BOOL _inServerConfigure;
 }
 
 -(void)setTitle:(NSString *)title {
+    // PD_WINDOW_TRACE: who titles a window, to find what creates a window nobody asked for
+    if(getenv("PD_WINDOW_TRACE")){
+     FILE *file=fopen("/tmp/pd-window.log","a");
+
+     if(file!=NULL){
+      fprintf(file,"PD-WINDOW %p %s title %s\n",self,object_getClassName(self),[title UTF8String]);
+      for(NSString *frame in [NSThread callStackSymbols])
+       fprintf(file,"    %s\n",[frame UTF8String]);
+      fclose(file);
+     }
+    }
     title=[title copy];
     [_title release];
     _title=title;
@@ -1333,7 +1399,17 @@ static BOOL pdWindowColorsEqual(NSColor *a,NSColor *b) {
 }
 
 -(void)setAlphaValue:(CGFloat)value {
+   if (!(value >= 0))
+    value=0;
+   else if (value > 1)
+    value=1;
    _alphaValue=value;
+
+   struct wsRPCWindowAlpha data = {
+       { kWSWindowSetAlpha, sizeof(struct wsRPCWindowAlpha) - sizeof(struct wsRPCBase) },
+       (int)_number, (uint32_t)(value * UINT32_MAX + 0.5)
+   };
+   _windowServerRPC(&data, sizeof(data), NULL, NULL);
 }
 
 -(void)_toolbarSizeDidChangeFromOldHeight:(CGFloat)oldHeight {
@@ -1382,7 +1458,20 @@ static BOOL pdWindowColorsEqual(NSColor *a,NSColor *b) {
      [[self _backgroundView] addSubview:[_toolbar _view]];
      [[self _backgroundView] setNeedsDisplay:YES];
     }
-    [self _toolbarSizeDidChangeFromOldHeight:oldHeight];
+    // as on macOS 15 a new toolbar grows the frame by its whole band, the title bar's share included
+    // for the unified styles, and the content keeps the rest
+    if(_toolbar!=nil && oldHeight==0 && [_toolbar isVisible] && !(_styleMask&NSFullSizeContentViewWindowMask)){
+     CGFloat title=PDThemeMetric(@"windowTitleBarHeight");
+     CGFloat grow=[self _pdToolbarInTitlebar] ? [self _pdChromeHeight] : [self _pdChromeHeight]-title;
+     NSRect frame=[self frame];
+
+     [_toolbar layoutFrameSizeWithWidth:NSWidth([[self _backgroundView] bounds])];
+     frame.size.height+=grow;
+     frame.origin.y-=grow;
+     [self setFrame:frame display:NO animate:NO];
+    }
+    else
+     [self _toolbarSizeDidChangeFromOldHeight:oldHeight];
    }
 }
 
@@ -1536,7 +1625,56 @@ static char mouseConfinementRectKey;
 
 -(void)setTitleVisibility:(NSWindowTitleVisibility)value {
    _titleVisibility=value;
+   // the automatic toolbar style is compact without a title
+   [_backgroundView resizeSubviewsWithOldSize:[_backgroundView bounds].size];
    [_backgroundView setNeedsDisplay:YES];
+}
+
+// the title bar and the toolbar together, as tall as macOS 15 makes them for each toolbar style
+-(CGFloat)_pdChromeHeight {
+   CGFloat title=PDThemeMetric(@"windowTitleBarHeight");
+
+   if(_toolbar==nil || ![_toolbar isVisible])
+    return title;
+   switch(_toolbarStyle){
+    case NSWindowToolbarStyleExpanded:
+     // labels under the icons make the expanded toolbar taller
+     return title+PDThemeMetric([_toolbar displayMode]==NSToolbarDisplayModeIconOnly ? @"toolbarExpandedHeight" : @"toolbarExpandedLabelHeight");
+    case NSWindowToolbarStylePreference:
+     return title+PDThemeMetric(@"toolbarPreferenceHeight");
+    case NSWindowToolbarStyleUnified:
+     return PDThemeMetric(@"windowUnifiedTitleBarHeight");
+    case NSWindowToolbarStyleUnifiedCompact:
+     return PDThemeMetric(@"windowCompactTitleBarHeight");
+    default:
+     return PDThemeMetric(_titleVisibility==NSWindowTitleHidden ? @"windowCompactTitleBarHeight" : @"windowUnifiedTitleBarHeight");
+   }
+}
+
+static char titlebarBandKey;
+
+// the band a full size window without a toolbar draws its own toolbar in, the lights centre in it, 0 when unset
+-(CGFloat)_pdTitlebarBandHeight {
+   return [objc_getAssociatedObject(self,&titlebarBandKey) doubleValue];
+}
+
+-(void)_pdSetTitlebarBandHeight:(CGFloat)height {
+   objc_setAssociatedObject(self,&titlebarBandKey,height>0?@(height):nil,OBJC_ASSOCIATION_RETAIN);
+   if([[self _backgroundView] respondsToSelector:@selector(_layoutControls)])
+    [[self _backgroundView] performSelector:@selector(_layoutControls)];
+   [[self _backgroundView] setNeedsDisplay:YES];
+}
+
+// the unified styles put the toolbar in the title bar's band, the others below it
+-(BOOL)_pdToolbarInTitlebar {
+   return _toolbar!=nil && [_toolbar isVisible] && _toolbarStyle!=NSWindowToolbarStyleExpanded && _toolbarStyle!=NSWindowToolbarStylePreference;
+}
+
+// what the toolbar adds above the content, nothing when the content runs under the title bar
+-(CGFloat)_pdToolbarConsumedHeight {
+   if(_toolbar==nil || ![_toolbar isVisible] || (_styleMask&NSFullSizeContentViewWindowMask))
+    return 0;
+   return [self _pdChromeHeight]-PDThemeMetric(@"windowTitleBarHeight");
 }
 
 -(void)setTitlebarAppearsTransparent:(BOOL)value {
@@ -1553,8 +1691,12 @@ static char mouseConfinementRectKey;
 
 // a view drawn where the title bar would be starts the same compositor move the title bar does
 // the compositor has no pointer confinement yet, so the rect is kept for callers to read back and the pointer stays free
+// a double click there is a double click on the title bar, the frame view acts on AppleActionOnDoubleClick
 -(void)performWindowDragWithEvent:(NSEvent *)event {
-   [self requestMove:event];
+   if([event type]==NSLeftMouseDown && [event clickCount]==2 && [_backgroundView respondsToSelector:@selector(_titlebarDoubleClicked)])
+    [_backgroundView performSelector:@selector(_titlebarDoubleClicked)];
+   else
+    [self requestMove:event];
 }
 
 -(void)setAllowsToolTipsWhenApplicationIsInactive:(BOOL)value {
@@ -1759,6 +1901,15 @@ static char mouseConfinementRectKey;
     return _isMiniaturized;
 }
 
+-(void)setIsMiniaturized:(BOOL)miniaturized {
+    if (miniaturized == _isMiniaturized)
+        return;
+    if (miniaturized)
+        [self miniaturize:nil];
+    else
+        [self deminiaturize:nil];
+}
+
 -(BOOL)isMovable {
    return _isMovable;
 }
@@ -1768,8 +1919,8 @@ static char mouseConfinementRectKey;
 }
 
 -(BOOL)canBecomeKeyWindow {
-    // The NSWindow implementation returns YES if the window has a title bar or a resize bar, or NO otherwise
-    return (_styleMask & (NSTitledWindowMask|NSResizableWindowMask)) != 0;
+    // The NSWindow implementation returns YES if the window has a title bar, resize bar, or is a sheet
+    return (_styleMask & (NSTitledWindowMask|NSResizableWindowMask|NSDocModalWindowMask)) != 0;
 }
 
 -(BOOL)canBecomeMainWindow {
@@ -1822,19 +1973,21 @@ static char mouseConfinementRectKey;
 }
 
 -(NSRect)frameRectForContentRect:(NSRect)contentRect {
-   NSRect result=CGOutsetRectForNativeWindowBorder(contentRect,[self styleMask]);
+   NSRect result=PDFrameRectForContentRectBorder(contentRect,[self styleMask]);
 
    if([_toolbar _view]!=nil && ![[_toolbar _view] isHidden])
     result.size.height+=[[_toolbar _view] frame].size.height;
+   result.size.height+=[self _pdMenuStripExtra];
 
     return result;
 }
 
 -(NSRect)contentRectForFrameRect:(NSRect)frameRect {
-   NSRect result=CGInsetRectForNativeWindowBorder(frameRect,[self styleMask]);
+   NSRect result=PDContentRectForFrameRectBorder(frameRect,[self styleMask]);
 
    if([_toolbar _view]!=nil && ![[_toolbar _view] isHidden])
     result.size.height-=[[_toolbar _view] frame].size.height;
+   result.size.height-=[self _pdMenuStripExtra];
 
    return result;
 }
@@ -1965,7 +2118,8 @@ static char mouseConfinementRectKey;
    used to be the other way round, which left -makeKeyWindow merely preparing
    a responder chain and no window ever actually key. */
 -(void)makeKeyWindow {
-   if([self isKeyWindow])
+   // as on macOS a window off screen does not take key, it gets it when ordered in
+   if([self isKeyWindow] || !_isVisible)
     return;
 
    NSWindow *previous=[NSApp keyWindow];
@@ -2015,16 +2169,53 @@ static char mouseConfinementRectKey;
    [self displayIfNeeded];
 }
 
+static char sentSizesKey;
+
+// the last sizes this window gave the compositor, its configures can arrive after the window has moved on
+-(void)_pdRememberSentSize:(NSSize)size {
+   NSMutableArray *sizes=objc_getAssociatedObject(self,&sentSizesKey);
+
+   if(sizes==nil){
+    sizes=[NSMutableArray array];
+    objc_setAssociatedObject(self,&sentSizesKey,sizes,OBJC_ASSOCIATION_RETAIN);
+   }
+   [sizes addObject:[NSValue valueWithSize:size]];
+   if([sizes count]>8)
+    [sizes removeObjectAtIndex:0];
+}
+
+// a configure that repeats a size the window had before and no longer has is the compositor catching up
+// a zoomed window asked the compositor for its size, so zooming a second time takes the size it left before
+-(BOOL)_pdIsStaleConfigureSize:(NSSize)size {
+   if(NSEqualSizes(size,_frame.size) || _isZoomed)
+    return NO;
+   for(NSValue *sent in objc_getAssociatedObject(self,&sentSizesKey))
+    if(NSEqualSizes([sent sizeValue],size))
+     return YES;
+   return NO;
+}
+
 // a tiling compositor picks the size, the top edge stays put in Cocoa's bottom-left coordinates
 -(void)_serverDidConfigureSize:(NSValue *)value {
    NSSize size=[value sizeValue];
    NSRect frame=[self frame];
 
+   // as on macOS a window off screen keeps the size the app gave it, and a stale echo is not a new size
+   if(!_isVisible || [self _pdIsStaleConfigureSize:size])
+    return;
+
    // clamped before the top edge is kept, -setFrame: would clamp after and move the top instead
    size.width=MAX(size.width,[self minSize].width);
    size.height=MAX(size.height,[self minSize].height);
-   size.width=MIN(size.width,[self maxSize].width);
-   size.height=MIN(size.height,[self maxSize].height);
+   if([self maxSize].width>0)
+    size.width=MIN(size.width,[self maxSize].width);
+   if([self maxSize].height>0)
+    size.height=MIN(size.height,[self maxSize].height);
+   // a compositor that leaves a side to the window sends zero for it
+   if(size.width<=0)
+    size.width=frame.size.width;
+   if(size.height<=0)
+    size.height=frame.size.height;
    // a fullscreen window takes the compositor size whatever its style
    if(!(_styleMask&(NSResizableWindowMask|NSFullScreenWindowMask)) || NSEqualSizes(size,frame.size))
     return;
@@ -2043,7 +2234,8 @@ static char mouseConfinementRectKey;
 // only the local frame changes, telling the server would move it again
 -(void)_serverDidMoveTo:(NSValue *)value {
    NSPoint topLeft=[value pointValue];
-   NSRect screen=[[NSScreen mainScreen] frame];
+   // counted from the top of the display at 0,0, whichever screen the window is on
+   NSRect screen=[[[NSScreen screens] objectAtIndex:0] frame];
    NSPoint origin=NSMakePoint(topLeft.x,NSMaxY(screen)-topLeft.y-_frame.size.height);
 
    if(NSEqualPoints(origin,_frame.origin))
@@ -2115,16 +2307,23 @@ static char mouseConfinementRectKey;
    }
 }
 
+// the direction of the key view change in progress, which the new first responder may ask for
+static NSSelectionDirection pdKeyViewDirection=NSDirectSelection;
+
 -(void)selectKeyViewFollowingView:(NSView *)view {
    NSView *next=[view nextValidKeyView];
 
+   pdKeyViewDirection=NSSelectingNext;
    [self makeFirstResponder:next];
+   pdKeyViewDirection=NSDirectSelection;
 }
 
 -(void)selectKeyViewPrecedingView:(NSView *)view {
    NSView *next=[view previousValidKeyView];
 
+   pdKeyViewDirection=NSSelectingPrevious;
    [self makeFirstResponder:next];
+   pdKeyViewDirection=NSDirectSelection;
 }
 
 -(void)recalculateKeyViewLoopIfNeeded {
@@ -2154,8 +2353,7 @@ static char mouseConfinementRectKey;
 }
 
 -(NSSelectionDirection)keyViewSelectionDirection {
-   NSUnimplementedMethod();
-   return 0;
+   return pdKeyViewDirection;
 }
 
 - (void)disableKeyEquivalentForDefaultButtonCell {
@@ -2215,14 +2413,19 @@ static char mouseConfinementRectKey;
 }
 
 -(void)setViewsNeedDisplay:(BOOL)flag {
-   // every request schedules, a skipped display of a hidden window leaves the flag set
-   if(flag){
-    // NSApplication does a _displayAllWindowsIfNeeded before every event, but there are some things which wont generate
-    // an event such as performOnMainThread, so we do the callout here too. There is probably a better way to do this
-       [[NSRunLoop currentRunLoop] cancelPerformSelector:@selector(_displayAllWindowsIfNeeded) target:NSApp argument:nil]; // Be sure we don't accumulate unneeded perform operations
-       [[NSRunLoop currentRunLoop] performSelector:@selector(_displayAllWindowsIfNeeded) target:NSApp argument:nil order:0 modes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSModalPanelRunLoopMode, NSEventTrackingRunLoopMode, nil]];
-   }
-    _viewsNeedDisplay=flag;
+   static BOOL displayScheduled;
+   _viewsNeedDisplay=flag;
+   if(!flag || displayScheduled)
+    return;
+
+   // clients that drive CFRunLoop directly also need their repaints
+   displayScheduled=YES;
+   CFRunLoopRef mainLoop=CFRunLoopGetMain();
+   CFRunLoopPerformBlock(mainLoop,kCFRunLoopCommonModes,^{
+    displayScheduled=NO;
+    [NSApp _displayAllWindowsIfNeeded];
+   });
+   CFRunLoopWakeUp(mainLoop);
 }
 
 -(void)disableFlushWindow {
@@ -2278,6 +2481,10 @@ static char mouseConfinementRectKey;
    _damageFull=NO;
 }
 
+static int windowServerDMABufIdle(int windowID,unsigned long long bufferID){
+    return _windowServerDMABufIdle(windowID,bufferID);
+}
+
 -(void)flushWindow {
     if(_flushDisabled > 0)
         _flushNeeded=YES;
@@ -2285,17 +2492,58 @@ static char mouseConfinementRectKey;
         _flushNeeded=NO;
 
         if(!([self isOpaque] && [_contentView isKindOfClass:[NSOpenGLView class]] && [_contentView isOpaque])) {
-            O2ContextFlush(_context);
-
-            /* The drawing landed in the shared buffer; the window server has to
-             * be told before the compositor will show it. */
             struct wsRPCWindow flush = {
                 { kWSWindowFlush, sizeof(struct wsRPCWindow) - sizeof(struct wsRPCBase) },
                 _number, _frame.origin.x, _frame.origin.y,
                 _frame.size.width, _frame.size.height, _styleMask, 0, {'\0'}, _level
             };
+            struct O2GLESDMABuf buffer;
+            unsigned long long bufferID;
+            BOOL attempted;
+            static int flushStats=-1,flushCount;
+            static double flushMs;
+            struct timespec flushStart,flushEnd;
+
+            if(flushStats<0)
+                flushStats=getenv("PD_WS_STATS")!=NULL;
+            if(flushStats)
+                clock_gettime(CLOCK_MONOTONIC,&flushStart);
+
             [self _fillFlushDamage:&flush];
+            // a window drawn on the GPU is shown from its GPU buffer, nothing is read back
+            attempted=O2WindowContextPrepareDMABuf((O2ContextRef)_context,&buffer,&bufferID);
+            BOOL zeroCopy=attempted && _windowServerPresentDMABuf(_number,buffer.fd,(int)_frame.size.width,(int)_frame.size.height,buffer.stride,
+                  buffer.fourcc,buffer.modifier,bufferID,flush.damageX,flush.damageY,flush.damageW,flush.damageH);
+
+            // a window that cannot go to the compositor from the GPU, where reading back is slow, is drawn by the CPU from now on
+            if(!zeroCopy && O2WindowContextReadbackIsSlow((O2ContextRef)_context))
+                O2WindowContextAbandonGPU((O2ContextRef)_context);
+            if(!zeroCopy)
+                O2ContextFlush(_context);
+            if(zeroCopy){
+                O2WindowContextDMABufPresented((O2ContextRef)_context,_number,windowServerDMABufIdle);
+                goto flushed;
+            }
+            if(attempted){
+                // the window server may have shown a GPU buffer before, it gets the whole window now
+                flush.damageX=flush.damageY=0;
+                flush.damageW=(int)_frame.size.width;
+                flush.damageH=(int)_frame.size.height;
+            }
+
+            /* The drawing landed in the shared buffer; the window server has to
+             * be told before the compositor will show it. */
             _windowServerRPC(&flush, sizeof(flush), NULL, NULL);
+            flushed:
+            if(flushStats){
+                clock_gettime(CLOCK_MONOTONIC,&flushEnd);
+                flushMs+=(flushEnd.tv_sec-flushStart.tv_sec)*1000.0+(flushEnd.tv_nsec-flushStart.tv_nsec)/1e6;
+                if(++flushCount==50){
+                    fprintf(stderr,"AppKit: %d flushes, %.3f ms each, %s\n",flushCount,flushMs/flushCount,zeroCopy?"GPU buffer":"shared memory");
+                    flushCount=0;
+                    flushMs=0;
+                }
+            }
         }
     }
 }
@@ -2305,9 +2553,28 @@ static char mouseConfinementRectKey;
     [self flushWindow];
 }
 
+// windows being displayed now. A display pass for one of them that starts inside its own only marks it, and the outer
+// pass runs again once it is done, so drawing code that runs the event loop (a layer update that resizes its own
+// window) ends with a pass at the final state and not with an older state drawn over a newer one as the calls unwind
+static NSWindow *displayingWindows[16];
+static BOOL displayPending[16];
+static int displayingCount;
+
 -(void)displayIfNeeded {
+   for(int k=0;k<displayingCount;k++)
+    if(displayingWindows[k]==self){
+     displayPending[k]=YES;
+     return;
+    }
+
    if([self isVisible] && ![self isMiniaturized] && [self viewsNeedDisplay]){
     NSAutoreleasePool *pool=[NSAutoreleasePool new];
+    int slot=displayingCount<16 ? displayingCount++ : -1;
+
+    if(slot>=0){
+     displayingWindows[slot]=self;
+     displayPending[slot]=NO;
+    }
 
     if ([NSGraphicsContext quartzDebuggingIsEnabled] == YES) {
 
@@ -2319,11 +2586,19 @@ static char mouseConfinementRectKey;
        [self flushWindowIfNeeded];
     }
     [NSGraphicsContext setQuartzDebugMode: NO];
-    [self disableFlushWindow];
-    [_backgroundView displayIfNeeded];
-    [self enableFlushWindow];
-    [self flushWindowIfNeeded];
-    [self setViewsNeedDisplay:NO];
+    for(int pass=0;pass<4;pass++){
+     // cleared first, so a view invalidated while it draws leaves the window marked
+     [self setViewsNeedDisplay:NO];
+     [self disableFlushWindow];
+     [_backgroundView displayIfNeeded];
+     [self enableFlushWindow];
+     [self flushWindowIfNeeded];
+     if(slot<0 || (!displayPending[slot] && ![self viewsNeedDisplay]))
+      break;
+     displayPending[slot]=NO;
+    }
+    if(slot>=0)
+     displayingCount--;
     [pool release];
    }
 }
@@ -2497,8 +2772,29 @@ static char mouseConfinementRectKey;
    [self setFrame:frame display:YES];
 }
 
+-(void)_orderRelativeToWindow:(NSInteger)relativeTo above:(BOOL)above {
+    NSMutableArray *ordered = [NSApp _orderedWindowNumbers];
+    NSNumber *number = @(_number);
+    if (![ordered containsObject:number] || relativeTo == _number)
+        return;
+    [ordered removeObject:number];
+    NSUInteger index = [ordered indexOfObject:@(relativeTo)];
+    if (index == NSNotFound)
+        index = above ? 0 : [ordered count];
+    else if (!above)
+        index++;
+    [ordered insertObject:number atIndex:index];
+}
+
+void PDViewControllersAppear(NSView *view, BOOL appear, BOOL recurse);
+
 -(void)orderWindow:(NSWindowOrderingMode)place relativeTo:(int)relativeTo {
    BOOL wasVisible=_isVisible;
+   BOOL trace=getenv("PD_WS_TRACE")!=NULL;
+
+   if(trace)
+    fprintf(stderr,"AppKit: window %d order %ld relative to %d, visible %d\n",
+            _number,(long)place,relativeTo,wasVisible);
 
 // The move notifications are sent under unknown conditions around orderFront: in the Apple AppKit, we do them all the time here until it's figured out. I suspect it is a side effect of off-screen windows being at off-screen coordinates (as opposed to just being hidden)
    [self postNotificationName:NSWindowWillMoveNotification];
@@ -2520,14 +2816,14 @@ static char mouseConfinementRectKey;
     case NSWindowAbove:
      [self update];
 
-     /* A window being shown has to paint: -displayIfNeeded alone does nothing
-      * when nothing marked it dirty, leaving the surface mapped but blank. */
+     /* Showing a window invalidates its backing store. Let the scheduled
+      * display pass draw after ordering and its caller have returned. */
      if(!wasVisible)
       [_backgroundView setNeedsDisplay:YES];
 
      _isVisible=YES;
-     [self displayIfNeeded];
      [self _updateWSState];
+     [self _orderRelativeToWindow:relativeTo above:YES];
      if(!wasVisible)
       [_backgroundView _pdUpdateMetalLayers];
      // this is here since it would seem that doing this any earlier will not work.
@@ -2544,8 +2840,8 @@ static char mouseConfinementRectKey;
       [_backgroundView setNeedsDisplay:YES];
 
      _isVisible=YES;
-     [self displayIfNeeded];
      [self _updateWSState];
+     [self _orderRelativeToWindow:relativeTo above:NO];
      if(!wasVisible)
       [_backgroundView _pdUpdateMetalLayers];
      // this is here since it would seem that doing this any earlier will not work.
@@ -2563,7 +2859,12 @@ static char mouseConfinementRectKey;
      break;
    }
 
+   if(_isVisible!=wasVisible)
+    PDViewControllersAppear(_backgroundView,_isVisible,YES);
+
    [self postNotificationName:NSWindowDidMoveNotification];
+   if(trace)
+    fprintf(stderr,"AppKit: window %d finished order %ld\n",_number,(long)place);
 }
 
 -(void)orderFrontRegardless {
@@ -2683,15 +2984,24 @@ static char mouseConfinementRectKey;
             }
         }
 
+        // the gesture recognizers of the view and its superviews see the press first
+        if([view respondsToSelector:@selector(_pdSendGestureEvent:selector:)])
+         [view _pdSendGestureEvent:event selector:@selector(mouseDown:)];
+
         // Event goes to view, not first responder
         [view mouseDown:event];
         _mouseDownLocationInWindow=[event locationInWindow];
      }
      break;
 
-    case NSLeftMouseUp:
-     [[_backgroundView hitTest:_mouseDownLocationInWindow] mouseUp:event];
+    case NSLeftMouseUp:{
+     NSView *pressed=[_backgroundView hitTest:_mouseDownLocationInWindow];
+
+     if([pressed respondsToSelector:@selector(_pdSendGestureEvent:selector:)])
+      [pressed _pdSendGestureEvent:event selector:@selector(mouseUp:)];
+     [pressed mouseUp:event];
      _mouseDownLocationInWindow=NSMakePoint(NAN,NAN);
+     }
      break;
 
     case NSRightMouseDown:
@@ -2705,6 +3015,7 @@ static char mouseConfinementRectKey;
      break;
 
     case NSMouseMoved:{
+      [NSCursor _pdPointerMoved];
       int edges=[self _resizeEdgesAtPoint:[event locationInWindow]];
 
       // over the resize band the edge shape shows, leaving it, cursor rects decide again
@@ -2730,6 +3041,7 @@ static char mouseConfinementRectKey;
      break;
 
     case NSLeftMouseDragged:
+     [NSCursor _pdPointerMoved];
      [[_backgroundView hitTest:_mouseDownLocationInWindow] mouseDragged:event];
      break;
 
@@ -3031,11 +3343,11 @@ static char mouseConfinementRectKey;
 }
 
 // the NSWindowOcclusionStateVisible state applies while on screen, and nothing here tracks being covered by other windows
--(NSUInteger)occlusionState {
-   return [self isVisible] ? (1 << 1) : 0;
+-(NSWindowOcclusionState)occlusionState {
+   return [self isVisible] && ![self isMiniaturized] ? NSWindowOcclusionStateVisible : 0;
 }
 
-static char restorableKey, fullScreenFrameKey;
+static char restorableKey, fullScreenFrameKey, restorationClassKey;
 
 -(BOOL)isRestorable {
    NSNumber *value=objc_getAssociatedObject(self,&restorableKey);
@@ -3046,6 +3358,15 @@ static char restorableKey, fullScreenFrameKey;
 // stored only: no state restoration on PD
 -(void)setRestorable:(BOOL)value {
    objc_setAssociatedObject(self,&restorableKey,[NSNumber numberWithBool:value],OBJC_ASSOCIATION_RETAIN);
+}
+
+// the class asked to recreate the window at the next launch, stored only like restorable
+-(Class)restorationClass {
+   return objc_getAssociatedObject(self,&restorationClassKey);
+}
+
+-(void)setRestorationClass:(Class)value {
+   objc_setAssociatedObject(self,&restorationClassKey,value,OBJC_ASSOCIATION_ASSIGN);
 }
 
 // full screen is the screen's whole frame with the size it had before kept to come back to
@@ -3159,15 +3480,19 @@ static char restorableKey, fullScreenFrameKey;
 -(void)_showForActivation {
    if(_hiddenForDeactivate){
     _hiddenForDeactivate=NO;
+    if(!_isVisible && !_isMiniaturized)
+     [self showWindowWithoutActivation];
    }
 }
 
 -(void)showWindowWithoutActivation {
-    _isVisible = YES;
-    [self _updateWSState];
+    // Ordering paints the backing store without making the window key.
+    [self orderFront:nil];
 }
 
 -(void)hideWindow {
+    if(getenv("PD_WS_TRACE"))
+        fprintf(stderr,"AppKit: window %d hideWindow, visible %d\n",_number,_isVisible);
     _isVisible = NO;
     [self _updateWSState];
 }
@@ -3181,7 +3506,8 @@ static char restorableKey, fullScreenFrameKey;
 -(void)_forcedHideForDeactivation {
     if([self isVisible]){
         _hiddenForDeactivate=YES;
-        //_hiddenKeyWindow=[self isKeyWindow];
+        // -hide: takes the window off the screen, -unhide: puts it back
+        [self hideWindow];
     }
 }
 
@@ -3205,7 +3531,6 @@ static char restorableKey, fullScreenFrameKey;
 
 -(void)_setVisible:(BOOL)visible;
 {
-    _isVisible = visible;
     if(visible) {
         [self showWindowWithoutActivation];
     } else {
@@ -3265,17 +3590,14 @@ static char restorableKey, fullScreenFrameKey;
    NSRect    frame=[self frame];
    NSPoint   origin;
 
-   origin.y=frame.origin.y+(frame.size.height-sheetFrame.size.height);
+   // as measured on macOS 15: centred on the whole frame, the gap above rounded down, and never over
+   // the title bar and toolbar, a sheet too tall for that hangs from their bottom edge
+   CGFloat chrome=([self styleMask]&NSFullSizeContentViewWindowMask) ? [(NSThemeFrame *)[self _backgroundView] _titlebarHeight]
+       : NSHeight(frame)-NSMaxY([[self contentView] frame]);
+   CGFloat gap=PDThemeMetric(@"sheetCentred")!=0 ? MAX(floor((frame.size.height-sheetFrame.size.height)/2),chrome) : chrome;
+
    origin.x=frame.origin.x+floor((frame.size.width-sheetFrame.size.width)/2);
-
-
-   if ([self toolbar] != nil) {
-       origin.y -= [[[self toolbar] _view] frame].size.height;
-
-       // Depending on the final border types used on the toolbar and the sheets, the sheet placement
-       // sometimes looks better with a little "adjustment"....
-       origin.y++;
-   }
+   origin.y=NSMaxY(frame)-gap-sheetFrame.size.height;
 
    [sheet setFrameOrigin:origin];
 }
@@ -3748,7 +4070,7 @@ static char restorableKey, fullScreenFrameKey;
 
 // the band along the frame that resizes the window, as kWSResize* edges, wider along the corners
 -(int)_resizeEdgesAtPoint:(NSPoint)point {
-    const CGFloat edge = 5.0, corner = 16.0;
+    const CGFloat edge = 8.0, corner = 20.0;
     CGFloat width = NSWidth(_frame), height = NSHeight(_frame);
     int edges = 0;
 
@@ -3894,8 +4216,22 @@ static char restorableKey, fullScreenFrameKey;
         data.state = MAXIMIZED;
     else if(_isVisible == NO)
         data.state = HIDDEN;
+    if(getenv("PD_WS_TRACE"))
+        fprintf(stderr,"AppKit: window %d state %d, visible %d\n",_number,data.state,_isVisible);
+    NSMutableArray *ordered = [NSApp _orderedWindowNumbers];
+    NSNumber *number = @(_number);
+    if (!_isVisible || _isMiniaturized)
+        [ordered removeObject:number];
+    else if (![ordered containsObject:number])
+        [ordered insertObject:number atIndex:0];
     int len = sizeof(data);
-    return _windowServerRPC(&data, len, &data, &len) == KERN_SUCCESS;
+    BOOL success = _windowServerRPC(&data, len, &data, &len) == KERN_SUCCESS;
+    BOOL occlusionVisible = ([self occlusionState] & NSWindowOcclusionStateVisible) != 0;
+    if (occlusionVisible != _lastOcclusionVisible) {
+        _lastOcclusionVisible = occlusionVisible;
+        [self postNotificationName:NSWindowDidChangeOcclusionStateNotification];
+    }
+    return success;
 }
 
 @end
@@ -3943,7 +4279,7 @@ void CGNativeBorderFrameWidthsForStyle(unsigned styleMask,CGFloat *top,CGFloat *
         // FIXME: tool window style?
         // the title bar is the only frame, content runs to the window's edges as on macOS
         default:
-            *top=32;
+            *top=PDThemeMetric(@"windowTitleBarHeight");
             *left=0;
             *bottom=0;
             *right=0;

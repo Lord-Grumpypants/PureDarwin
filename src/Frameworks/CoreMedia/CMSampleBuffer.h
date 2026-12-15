@@ -54,6 +54,17 @@ enum {
     kCMVideoCodecType_HEVC = 'hvc1',
     kCMVideoCodecType_VP9 = 'vp09',
     kCMVideoCodecType_AV1 = 'av01',
+    kCMVideoCodecType_MPEG1Video = 'mp1v',
+    kCMVideoCodecType_MPEG2Video = 'mp2v',
+    kCMVideoCodecType_MPEG4Video = 'mp4v',
+    kCMVideoCodecType_H263 = 'h263',
+    kCMVideoCodecType_JPEG = 'jpeg',
+    kCMVideoCodecType_AppleProRes4444XQ = 'ap4x',
+    kCMVideoCodecType_AppleProRes4444 = 'ap4h',
+    kCMVideoCodecType_AppleProRes422HQ = 'apch',
+    kCMVideoCodecType_AppleProRes422 = 'apcn',
+    kCMVideoCodecType_AppleProRes422LT = 'apcs',
+    kCMVideoCodecType_AppleProRes422Proxy = 'apco',
 };
 
 enum {
@@ -114,6 +125,7 @@ OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef allocator, CMVideoCodecTy
 OSStatus CMVideoFormatDescriptionCreateForImageBuffer(CFAllocatorRef allocator, CVImageBufferRef imageBuffer,
                                                       CMVideoFormatDescriptionRef *formatDescriptionOut);
 CMVideoDimensions CMVideoFormatDescriptionGetDimensions(CMVideoFormatDescriptionRef videoDesc);
+CGRect CMVideoFormatDescriptionGetCleanAperture(CMVideoFormatDescriptionRef videoDesc, Boolean originIsAtTopLeft);
 OSStatus CMVideoFormatDescriptionGetH264ParameterSetAtIndex(CMFormatDescriptionRef videoDesc, size_t parameterSetIndex,
                                                             const uint8_t **parameterSetPointerOut, size_t *parameterSetSizeOut,
                                                             size_t *parameterSetCountOut, int *NALUnitHeaderLengthOut);
@@ -124,6 +136,11 @@ OSStatus CMSampleBufferCreate(CFAllocatorRef allocator, CMBlockBufferRef dataBuf
                               CMFormatDescriptionRef formatDescription, CMItemCount numSamples, CMItemCount numSampleTimingEntries,
                               const CMSampleTimingInfo *sampleTimingArray, CMItemCount numSampleSizeEntries,
                               const size_t *sampleSizeArray, CMSampleBufferRef *sampleBufferOut);
+OSStatus CMSampleBufferCreateReady(CFAllocatorRef allocator, CMBlockBufferRef dataBuffer,
+                                   CMFormatDescriptionRef formatDescription, CMItemCount numSamples,
+                                   CMItemCount numSampleTimingEntries, const CMSampleTimingInfo *sampleTimingArray,
+                                   CMItemCount numSampleSizeEntries, const size_t *sampleSizeArray,
+                                   CMSampleBufferRef *sampleBufferOut);
 OSStatus CMSampleBufferCreateReadyWithImageBuffer(CFAllocatorRef allocator, CVImageBufferRef imageBuffer,
                                                   CMVideoFormatDescriptionRef formatDescription, const CMSampleTimingInfo *sampleTiming,
                                                   CMSampleBufferRef *sampleBufferOut);

@@ -7,7 +7,7 @@
     <key>CFBundleExecutable</key>
     <string>PDFBSDrtw89</string>
     <key>CFBundleGetInfoString</key>
-    <string>1.0.0, Copyright (C) 2026 PureDarwin Project. All rights reserved.</string>
+    <string>1.0.0, Copyright (c) 2026 The PureDarwin Project. All rights reserved.</string>
     <key>CFBundleIdentifier</key>
     <string>org.puredarwin.driver.PDFBSDrtw89</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -31,7 +31,7 @@
             <key>IOClass</key>
             <string>PDFBSDrtw89</string>
             <key>IOPCIPrimaryMatch</key>
-            <string>0xc85210ec 0xb85210ec</string>
+            <string>0xc85210ec 0xb85210ec 0xb85b10ec 0xb52010ec 0xb85110ec 0x885210ec 0xa85a10ec 0x892210ec</string>
             <key>IOProbeScore</key>
             <integer>6000</integer>
             <key>IOProviderClass</key>

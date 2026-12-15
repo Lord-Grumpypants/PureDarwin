@@ -776,6 +776,14 @@ IOServiceAddMatchingNotification(
 {
     io_user_reference_t	asyncRef[kIOMatchingCalloutCount];
 
+    if (!notifyPort || !notification) {
+        if (notification)
+            *notification = IO_OBJECT_NULL;
+        if (matching)
+            CFRelease(matching);
+        return kIOReturnBadArgument;
+    }
+
     asyncRef[kIOMatchingCalloutFuncIndex]   = (io_user_reference_t) callback;
     asyncRef[kIOMatchingCalloutRefconIndex] = (io_user_reference_t) refcon;
 
@@ -865,6 +873,10 @@ void
 IONotificationPortDestroy(
 	IONotificationPortRef	notify )
 {
+	/* PureDarwin: a port whose creation failed comes back as NULL, destroying it does nothing */
+	if (notify == NULL)
+		return;
+
 	if (notify->cfmachPort) {
 		CFMachPortInvalidate(notify->cfmachPort);
 		CFRelease(notify->cfmachPort);

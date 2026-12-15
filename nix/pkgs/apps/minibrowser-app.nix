@@ -1,8 +1,10 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 # /Applications/MiniBrowser.app, so LaunchServices hands http and https links and html files to WebKitGTK's MiniBrowser
 # it is a bundle around the binary the webkitgtk package installs in /usr/libexec, which keeps a change here from rebuilding webkit
 { lib, runCommand }:
 
-runCommand "puredarwin-minibrowser-app" { } ''
+# the launcher is a guest script: its #!/bin/sh must not become a store path
+runCommand "puredarwin-minibrowser-app" { dontPatchShebangs = true; } ''
   app=$out/Applications/MiniBrowser.app/Contents
   mkdir -p $app/MacOS
 

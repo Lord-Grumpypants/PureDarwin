@@ -109,6 +109,7 @@ struct __FSEventStream {
 	dispatch_queue_t q;
 	dispatch_queue_t userq;
 	CFRunLoopRef rl;
+	CFRunLoopSourceRef runloop_source;
 	CFMutableArrayRef modes;
 	_Atomic int running;
 	int invalidated;
@@ -622,7 +623,14 @@ kernel_start(FSEventStreamRef s)
 }
 
 // kqueue fallback: directories and files are watched one by one, so it has no history and
-// sees only what fits under the watch limit (MustScanSubDirs says so), renames across directories show as remove and create
+// sees only what fits under the watch limit (MustScanSubDirs says so), renames across directories show as remove and create.
+// Every watch holds a descriptor, and FSEvents costs a Mac client none, so all streams of the process
+// share one budget of a sixteenth of the descriptor limit (16 under the default 256): a client with
+// several streams over big trees must not run out of descriptors for its own files. A quarter cost Codex
+// 64 of its 256 at idle, and programs sized for a Mac leave no
+// room for it.
+static _Atomic int gKqWatches;
+
 static int
 watch_limit(void)
 {
@@ -630,8 +638,8 @@ watch_limit(void)
 	int lim = KQ_MAX_WATCHES;
 
 	if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
-	    (rlim_t)lim > rl.rlim_cur / 2)
-		lim = (int)(rl.rlim_cur / 2);
+	    (rlim_t)lim > rl.rlim_cur / 16)
+		lim = (int)(rl.rlim_cur / 16);
 	return lim;
 }
 
@@ -693,7 +701,7 @@ add_watch(FSEventStreamRef s, const char *path, int isdir)
 	struct kevent kev;
 	int fd;
 
-	if (s->nwatches >= watch_limit()) {
+	if (atomic_load(&gKqWatches) >= watch_limit()) {
 		s->dropped = 1;
 		return NULL;
 	}
@@ -720,6 +728,7 @@ add_watch(FSEventStreamRef s, const char *path, int isdir)
 		return NULL;
 	}
 	s->watches[s->nwatches++] = w;
+	atomic_fetch_add(&gKqWatches, 1);
 	return w;
 }
 
@@ -728,6 +737,7 @@ drop_watch(FSEventStreamRef s, int i)
 {
 	struct watch *w = s->watches[i];
 
+	atomic_fetch_sub(&gKqWatches, 1);
 	close(w->fd);
 	free_ents(w->ents, w->nents);
 	free(w->path);
@@ -1037,6 +1047,26 @@ FSEventStreamRelease(FSEventStreamRef s)
 	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), s, destroy);
 }
 
+static void
+runloop_source_perform(void *info)
+{
+	(void)info;
+}
+
+static void
+clear_runloop(FSEventStreamRef s)
+{
+	if (!s->rl)
+		return;
+	CFRunLoopSourceInvalidate(s->runloop_source);
+	CFRelease(s->runloop_source);
+	CFRelease(s->modes);
+	CFRelease(s->rl);
+	s->runloop_source = NULL;
+	s->modes = NULL;
+	s->rl = NULL;
+}
+
 void
 FSEventStreamScheduleWithRunLoop(FSEventStreamRef s, CFRunLoopRef runLoop, CFStringRef runLoopMode)
 {
@@ -1044,12 +1074,25 @@ FSEventStreamScheduleWithRunLoop(FSEventStreamRef s, CFRunLoopRef runLoop, CFStr
 		return;
 	dispatch_sync(s->q, ^{
 		if (s->rl == NULL) {
-			s->rl = (CFRunLoopRef)CFRetain(runLoop);
+			// Delivery uses run-loop blocks. A source keeps the scheduled
+			// mode alive while there are no blocks waiting to run.
+			CFRunLoopSourceContext context = { .perform = runloop_source_perform };
+			CFRunLoopSourceRef source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
+			if (!source)
+				return;
 			s->modes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+			if (!s->modes) {
+				CFRelease(source);
+				return;
+			}
+			s->runloop_source = source;
+			s->rl = (CFRunLoopRef)CFRetain(runLoop);
 		}
 		if (s->rl == runLoop &&
-		    !CFArrayContainsValue(s->modes, CFRangeMake(0, CFArrayGetCount(s->modes)), runLoopMode))
+		    !CFArrayContainsValue(s->modes, CFRangeMake(0, CFArrayGetCount(s->modes)), runLoopMode)) {
 			CFArrayAppendValue(s->modes, runLoopMode);
+			CFRunLoopAddSource(runLoop, s->runloop_source, runLoopMode);
+		}
 	});
 }
 
@@ -1064,14 +1107,12 @@ FSEventStreamUnscheduleFromRunLoop(FSEventStreamRef s, CFRunLoopRef runLoop, CFS
 		if (s->rl != runLoop || s->modes == NULL)
 			return;
 		i = CFArrayGetFirstIndexOfValue(s->modes, CFRangeMake(0, CFArrayGetCount(s->modes)), runLoopMode);
-		if (i != kCFNotFound)
+		if (i != kCFNotFound) {
+			CFRunLoopRemoveSource(runLoop, s->runloop_source, runLoopMode);
 			CFArrayRemoveValueAtIndex(s->modes, i);
-		if (CFArrayGetCount(s->modes) == 0) {
-			CFRelease(s->modes);
-			CFRelease(s->rl);
-			s->modes = NULL;
-			s->rl = NULL;
 		}
+		if (CFArrayGetCount(s->modes) == 0)
+			clear_runloop(s);
 	});
 }
 
@@ -1136,12 +1177,7 @@ FSEventStreamInvalidate(FSEventStreamRef s)
 		if (s->userq)
 			dispatch_release(s->userq);
 		s->userq = NULL;
-		if (s->rl) {
-			CFRelease(s->modes);
-			CFRelease(s->rl);
-		}
-		s->modes = NULL;
-		s->rl = NULL;
+		clear_runloop(s);
 		s->invalidated = 1;
 	});
 }

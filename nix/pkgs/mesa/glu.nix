@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , fetchurl
@@ -6,6 +7,7 @@
 , pkg-config
 , nativeMesonTools
 , darwinCrossToolchain
+, ldid
 , nativeLd
 , libSystem
 , libcxxDylib
@@ -92,6 +94,7 @@ EOF
     # framework re-exports it, so it has to answer to its runtime name.
     ${darwinCrossToolchain}/bin/${targetTriple}-install_name_tool \
       -id /usr/lib/libGLU.1.dylib "$out/usr/lib/libGLU.1.dylib"
+    ${ldid}/bin/ldid -S "$(readlink -f "$out/usr/lib/libGLU.1.dylib")"
     runHook postInstall
   '';
 
@@ -99,6 +102,7 @@ EOF
   dontStrip = true;
 
   meta = with lib; {
+    license = licenses.sgi-b-20;
     description = "Mesa GLU, cross-built for PureDarwin's OpenGL.framework";
     homepage = "https://gitlab.freedesktop.org/mesa/glu";
     platforms = platforms.unix;

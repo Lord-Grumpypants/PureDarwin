@@ -44,6 +44,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 #import <AppKit/NSViewBackingLayer.h>
 #import <CoreGraphics/CGWindow.h>
 #import <QuartzCore/CALayerContext.h>
+#import <Onyx2D/O2Context_gles.h>
 #import <QuartzCore/CATransaction.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CAMetalLayer-Private.h>
@@ -90,6 +91,10 @@ static BOOL NSViewLayersEnabled=NO;
 
 -(void)encodeWithCoder:(NSCoder *)coder {
    NSUnimplementedMethod();
+}
+
+-(BOOL)allowsVibrancy {
+   return NO;
 }
 
 -initWithCoder:(NSCoder *)coder {
@@ -181,6 +186,13 @@ static BOOL NSViewLayersEnabled=NO;
    return self;
 }
 
+-(void)_detachRemoteSurfaceLayers {
+   for(CALayerHost *layer in _remoteSurfaceLayers)
+    [layer _pdDetach];
+   [_remoteSurfaceLayers release];
+   _remoteSurfaceLayers=nil;
+}
+
 -(void)dealloc {
 
     // Do this first?
@@ -203,12 +215,26 @@ static BOOL NSViewLayersEnabled=NO;
     if (_rectsBeingRedrawn!=NULL) {
         NSZoneFree(NULL, _rectsBeingRedrawn);
     }
+   [self _detachRemoteSurfaceLayers];
    [_layer release];
 
    [_layerContext invalidate];
    [_layerContext release];
 
    [super dealloc];
+}
+
+// the update runs in its own pool, contexts released during it go when the pool does
+static void updateLayerDeferringReleases(NSView *view) {
+   @autoreleasepool {
+      O2ContextBeginDeferringReleases();
+      @try {
+         [view updateLayer];
+      }
+      @finally {
+         O2ContextEndDeferringReleases();
+      }
+   }
 }
 
 static void invalidateTransform(NSView *self){
@@ -294,8 +320,17 @@ static CGAffineTransform concatViewTransform(CGAffineTransform result,NSView *vi
    }
 }
 
+// the nearest ancestor with a layer: this view's layer joins its tree, as on macOS
+static NSView *layerAncestor(NSView *self){
+   for(NSView *view=self->_superview;view!=nil;view=[view superview])
+    if([view layer]!=nil)
+     return view;
+   return nil;
+}
+
 static inline void configureLayerGeometry(NSView *self){
    CALayer *layer=self->_layer;
+   NSView *ancestor;
 
    if(layer==nil)
     return;
@@ -311,6 +346,8 @@ static inline void configureLayerGeometry(NSView *self){
 
    if([layer superlayer]==nil)
     [layer setPosition:CGPointMake(0,0)];
+   else if((ancestor=layerAncestor(self))!=nil && ancestor!=self->_superview)
+    [layer setPosition:[self->_superview convertRect:self->_frame toView:ancestor].origin];
    else
     [layer setPosition:self->_frame.origin];
 
@@ -543,10 +580,24 @@ static inline void buildTransformsIfNeeded(NSView *self) {
    return _isHidden || [_superview isHiddenOrHasHiddenAncestor];
 }
 
+-(void)_notifyHiddenStateChanged:(BOOL)hidden {
+   NSArray *children=[_subviews copy];
+   if(hidden)
+    [self viewDidHide];
+   else
+    [self viewDidUnhide];
+
+   for(NSView *child in children)
+    if([child superview]==self && ![child isHidden])
+     [child _notifyHiddenStateChanged:hidden];
+   [children release];
+}
+
 -(void)setHidden:(BOOL)flag {
     flag=flag?YES:NO;
 
     if (_isHidden != flag) {
+        BOOL wasHidden=[self isHiddenOrHasHiddenAncestor];
         invalidateTransform(self);
         if ((_isHidden = flag)) {
             id view=[_window firstResponder];
@@ -562,10 +613,9 @@ static inline void buildTransformsIfNeeded(NSView *self) {
 
         [[self superview] setNeedsDisplay:YES];
 
-        if(_isHidden)
-            [self viewDidHide];
-        else
-            [self viewDidUnhide];
+        BOOL hidden=[self isHiddenOrHasHiddenAncestor];
+        if(wasHidden!=hidden)
+            [self _notifyHiddenStateChanged:hidden];
    }
 }
 
@@ -818,7 +868,35 @@ static BOOL isSurfaceLayer(CALayer *layer){
    return [layer isKindOfClass:[CAMetalLayer class]] || [layer isKindOfClass:[CALayerHost class]];
 }
 
+// CALayerHosts somewhere under a view's own layer (Chromium puts its compositor's under a flipped sublayer): each is a
+// subsurface over the whole view
+static void attachLayerHosts(NSView *self,CALayer *layer,int depth){
+   for(CALayer *sub in [layer sublayers]){
+    if([sub isKindOfClass:[CALayerHost class]]){
+     CALayerHost *host=(CALayerHost *)sub;
+
+     if(self->_window==nil)
+      [host _pdDetach];
+     else {
+      CGRect r=metalLayerRect(self);
+
+      if([host _pdIsAttached])
+       [host setWindowOrigin:r.origin];
+      else
+       [host _pdAttachToWindowNumber:[self->_window windowNumber] origin:r.origin size:r.size];
+     }
+    }
+    else if(depth<4)
+     attachLayerHosts(self,sub,depth+1);
+   }
+}
+
 static void updateMetalLayer(NSView *self){
+   if(self->_layer!=nil && !isSurfaceLayer(self->_layer))
+    attachLayerHosts(self,self->_layer,0);
+   if(getenv("PD_CA_TRACE"))
+    fprintf(stderr,"PD-CA updateMetalLayer view %s layer %s surface %d window %p attached %d\n",object_getClassName(self),self->_layer?object_getClassName(self->_layer):"nil",
+     isSurfaceLayer(self->_layer),self->_window,isSurfaceLayer(self->_layer)?[(CAMetalLayer *)self->_layer _pdIsAttached]:0);
    if(!isSurfaceLayer(self->_layer))
     return;
 
@@ -879,6 +957,8 @@ static void updateMetalLayer(NSView *self){
     if(_superview!=nil)
         layerFrame=[_superview convertRect:layerFrame toView:nil];
 
+    if(_layer!=nil && !isSurfaceLayer(_layer))
+        configureLayerGeometry(self);
     [_layerContext setFrame:layerFrame];
 
    invalidateTransform(self);
@@ -922,6 +1002,8 @@ static void updateMetalLayer(NSView *self){
 -(void)setBounds:(NSRect)bounds {
     if (!NSEqualRects(bounds, _bounds)) {
         _bounds=bounds;
+        if(_layer!=nil && !isSurfaceLayer(_layer))
+            configureLayerGeometry(self);
         invalidateTransform(self);
 
         [_window invalidateCursorRectsForView:self]; // this also invalidates tracking areas
@@ -961,14 +1043,18 @@ static void updateMetalLayer(NSView *self){
    _postsNotificationOnBoundsChange=flag;
 }
 
+void PDViewControllersAppear(NSView *view, BOOL appear, BOOL recurse);
+
 -(void)_setWindow:(NSWindow *)window {
     if (_window != window) {
+        BOOL wasShown = [_window isVisible];
         BOOL windowRecalulatesKeyViewLoop = [window autorecalculatesKeyViewLoop];
         if (windowRecalulatesKeyViewLoop)
             [self setNextKeyView:nil];
 
         [self viewWillMoveToWindow:window];
 
+        [self _detachRemoteSurfaceLayers];
         _window=window;
 
         [_subviews makeObjectsPerformSelector:_cmd withObject:window];
@@ -979,7 +1065,13 @@ static void updateMetalLayer(NSView *self){
             [_window recalculateKeyViewLoop];
 
         [self viewDidMoveToWindow];
+        // subviews were moved above, so only this view's controller is told here
+        if ([window isVisible] != wasShown)
+            PDViewControllersAppear(self, [window isVisible], NO);
         updateMetalLayer(self);
+        // constraints and layout code of a view that joins a window run once it is there
+        if(window!=nil && [self superview]!=nil)
+         [self _pdScheduleLayout];
     }
 }
 
@@ -996,34 +1088,42 @@ static void updateMetalLayer(NSView *self){
 -(void)_insertSubview:(NSView *)view atIndex:(NSUInteger)index {
 
    [view retain];
-   if([view superview]==self)
+   BOOL wasHidden=[view isHiddenOrHasHiddenAncestor];
+   BOOL movedSuperview=([view superview]!=self);
+   if(!movedSuperview)
     [_subviews removeObjectIdenticalTo:view];
    else{
     [view removeFromSuperview];
-
-    [view _setWindow:_window];
+    wasHidden=[view isHiddenOrHasHiddenAncestor];
 
     [view viewWillMoveToSuperview:self];
     [view _setSuperview:self];
-    // _setWindow placed hosted layers before the view had this superview, so place them again
-    [view _pdUpdateMetalLayers];
    }
 
    if(index==NSNotFound)
     [_subviews addObject:view];
    else
     [_subviews insertObject:view atIndex:index];
-   [view release];
 
    invalidateTransform(view);
 
    [self setNeedsDisplayInRect:[view frame]];
 
-   [view viewDidMoveToSuperview];
+   if(movedSuperview){
+    [view _pdRejoinLayerTree];
+    [view viewDidMoveToSuperview];
+    [view _setWindow:_window];
+    [view _pdUpdateMetalLayers];
+   }
    [self didAddSubview:view];
 
    if(_wantsLayer)
     [view setWantsLayer:YES];
+
+   BOOL hidden=[view isHiddenOrHasHiddenAncestor];
+   if(wasHidden!=hidden)
+    [view _notifyHiddenStateChanged:hidden];
+   [view release];
 }
 
 -(void)addSubview:(NSView *)view {
@@ -1342,14 +1442,21 @@ static void updateMetalLayer(NSView *self){
 -(void)removeFromSuperviewWithoutNeedingDisplay {
    NSView *removeFrom=_superview;
    NSWindow *window=[self window];
+   BOOL wasHidden=[self isHiddenOrHasHiddenAncestor];
 
+   [self retain];
    [removeFrom willRemoveSubview:self];
    [self _deepResignFirstResponder];
    [self _setSuperview:nil];
+   [self _pdRejoinLayerTree];
    [self _setWindow:nil];
 
    [removeFrom _removeViewWithoutDisplay:self];
    [window _invalidateTrackingAreas];
+   BOOL hidden=[self isHiddenOrHasHiddenAncestor];
+   if(wasHidden!=hidden)
+    [self _notifyHiddenStateChanged:hidden];
+   [self release];
 }
 
 -(void)viewWillMoveToSuperview:(NSView *)view {
@@ -1468,6 +1575,10 @@ static void updateMetalLayer(NSView *self){
 -(void)viewWillStartLiveResize {
     _inLiveResize=YES;
    [_subviews makeObjectsPerformSelector:_cmd];
+}
+
+// the backing scale or colour space changed, subclasses redraw for it
+-(void)viewDidChangeBackingProperties {
 }
 
 -(void)viewDidEndLiveResize {
@@ -1655,6 +1766,7 @@ static CGFloat backingScale(NSView *self){
 }
 
 -(void)_removeLayerFromSuperlayer {
+   [self _detachRemoteSurfaceLayers];
    [_layer removeFromSuperlayer];
    [_layerContext invalidate];
    [_layerContext release];
@@ -1662,7 +1774,7 @@ static CGFloat backingScale(NSView *self){
 }
 
 -(void)_createLayerContextIfNeeded {
-   if([_superview layer]==nil){
+   if(_layerContext==nil && layerAncestor(self)==nil){
     _layerContext=[[CALayerContext alloc] initWithFrame:[self frame]];
     [_layerContext setDelegate:self];
     [_layerContext setLayer:_layer];
@@ -1680,6 +1792,60 @@ static CGFloat backingScale(NSView *self){
    [[self window] flushWindow];
 }
 
+// the ES renderer's texture drawn into the GPU window context where that can be done, nothing is read back
+-(BOOL)_drawLayerTextureOnGPU {
+   unsigned texture=[_layerContext GLESTexture];
+   CGContextRef port=[[[self window] graphicsContext] graphicsPort];
+   NSRect bounds=[self bounds];
+   BOOL drawn;
+
+   if(texture==0 || port==NULL)
+    return NO;
+   [[self window] _addDamage:[self convertRect:[self visibleRect] toView:nil]];
+   CGContextSaveGState(port);
+   CGContextResetClip(port);
+   CGContextSetCTM(port,[self transformToWindow]);
+   CGContextClipToRect(port,[self visibleRect]);
+   if([self isFlipped]){
+    CGContextTranslateCTM(port,0,NSMaxY(bounds)+NSMinY(bounds));
+    CGContextScaleCTM(port,1,-1);
+   }
+   drawn=O2ContextDrawGLESTexture((O2ContextRef)port,texture,(int)[self frame].size.width,(int)[self frame].size.height,O2RectMake(bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height));
+   CGContextRestoreGState(port);
+   if(getenv("PD_WS_STATS")!=NULL){
+    static int reported;
+
+    if(reported++<3)
+     fprintf(stderr,"AppKit: layer view texture %s\n",drawn?"drawn on the GPU":"declined by the GPU, read back");
+   }
+   return drawn;
+}
+
+static void attachRemoteLayers(NSView *view, CALayer *parent, CGPoint origin, NSMutableArray *attached) {
+   for(CALayer *child in [parent sublayers]){
+    if([child isHidden])
+     continue;
+    CGRect frame=[child frame];
+    CGPoint childOrigin=CGPointMake(origin.x+CGRectGetMinX(frame),origin.y+CGRectGetMinY(frame));
+    if([child isKindOfClass:[CALayerHost class]]){
+     CALayerHost *host=(CALayerHost *)child;
+     if(CGRectIsEmpty(frame))
+      frame.size=[parent bounds].size;
+     NSRect local=NSMakeRect(childOrigin.x,childOrigin.y,frame.size.width,frame.size.height);
+     NSRect rect=[view convertRect:local toView:nil];
+     NSWindow *window=[view window];
+     CGPoint position=CGPointMake(rect.origin.x,[window frame].size.height-NSMaxY(rect));
+     if([host _pdIsAttached])
+      [host setWindowOrigin:position];
+     else
+      [host _pdAttachToWindowNumber:[window windowNumber] origin:position size:rect.size];
+     [attached addObject:host];
+    }
+    else
+     attachRemoteLayers(view,child,childOrigin,attached);
+   }
+}
+
 // the layer tree renders offscreen, its pixels go into the window over what the views drew
 -(void)_drawLayerContext {
    CGImageRef image;
@@ -1687,10 +1853,19 @@ static CGFloat backingScale(NSView *self){
 
    if(_layerContext==nil || ![self canDraw])
     return;
+   NSMutableArray *attached=[NSMutableArray array];
+   attachRemoteLayers(self,_layer,CGPointZero,attached);
+   for(CALayerHost *host in _remoteSurfaceLayers)
+    if([attached indexOfObjectIdenticalTo:host]==NSNotFound)
+     [host _pdDetach];
+   [_remoteSurfaceLayers release];
+   _remoteSurfaceLayers=[attached count] ? [attached copy] : nil;
    // a bare backing layer has nothing of its own to show, so skip the readback
    if([[_layer sublayers] count]==0 && [_layer contents]==nil && [_layer backgroundColor]==NULL && [_layer borderWidth]==0)
     return;
    [_layerContext render];
+   if([self _drawLayerTextureOnGPU])
+    return;
    if((image=[_layerContext createImage])==NULL)
     return;
    // a view with a layer draws into a bitmap of its own, so this goes to the window's context directly
@@ -1717,10 +1892,31 @@ static CGFloat backingScale(NSView *self){
 }
 
 -(void)_addLayerToSuperlayer {
+   NSView *ancestor;
+
    if(_layer==nil)
     return;
-   [[_superview layer] addSublayer:_layer];
-   [self _createLayerContextIfNeeded];
+   if((ancestor=layerAncestor(self))!=nil){
+    [_layerContext invalidate];
+    [_layerContext release];
+    _layerContext=nil;
+    [[ancestor layer] addSublayer:_layer];
+    configureLayerGeometry(self);
+   }
+   else
+    [self _createLayerContextIfNeeded];
+}
+
+// a view that moved puts its layer, or its subviews' layers, in the tree of its new layered ancestor
+-(void)_pdRejoinLayerTree {
+   if(_layer==nil){
+    [_subviews makeObjectsPerformSelector:_cmd];
+    return;
+   }
+   if(isSurfaceLayer(_layer))
+    return;
+   [self _removeLayerFromSuperlayer];
+   [self _addLayerToSuperlayer];
 }
 
 /*
@@ -1766,6 +1962,8 @@ static CGFloat backingScale(NSView *self){
    if(_layer==nil){
     _layer=[[self makeBackingLayer] retain];
     configureLayerGeometry(self);
+    // a backing CAMetalLayer made once the view is in its window needs the window's surface now
+    updateMetalLayer(self);
    }
 
    [self _addLayerToSuperlayer];
@@ -1791,6 +1989,9 @@ static CGFloat backingScale(NSView *self){
 }
 
 -(void)setLayer:(CALayer *)value {
+   // a CALayerHost added under this layer later finds the view through it
+   if(value!=nil)
+    objc_setAssociatedObject(value,@selector(_pdUpdateMetalLayers),self,OBJC_ASSOCIATION_ASSIGN);
    if(getenv("PD_CA_TRACE"))
     fprintf(stderr,"PD-CA view %s %p setLayer: %s %p\n",object_getClassName(self),self,value ? object_getClassName(value) : "nil",value);
    // a hosted CAMetalLayer or CALayerHost goes to its own subsurface, outside the CALayer renderer (which may be off)
@@ -1825,9 +2026,17 @@ static CGFloat backingScale(NSView *self){
      _layer=nil;
     }
     else {
-     [[_superview layer] replaceSublayer:_layer with:value];
+     CALayer *superlayer=[layerAncestor(self) layer];
+
+     if(superlayer!=nil)
+      [superlayer replaceSublayer:_layer with:value];
      [_layer release];
       _layer=value;
+     configureLayerGeometry(self);
+     if(superlayer==nil){
+      [self _createLayerContextIfNeeded];
+      [_layerContext setLayer:_layer];
+     }
     }
 
     [_subviews makeObjectsPerformSelector:@selector(_addLayerToSuperlayer)];
@@ -1976,17 +2185,33 @@ static void clearNeedsDisplay(NSView *self){
    self->_needsDisplay=NO;
 }
 
+// the views drawing now: one invalidated while it draws is not clean when the drawing ends
+static struct { NSView *view; BOOL invalidated; } drawingViews[32];
+static int drawingViewCount;
+
+static void noteInvalidatedWhileDrawing(NSView *self){
+   for(int k=0;k<drawingViewCount;k++)
+    if(drawingViews[k].view==self)
+     drawingViews[k].invalidated=YES;
+}
+
 -(void)setNeedsDisplay:(BOOL)flag {
    _needsDisplay=flag;
+   if(flag)
+    noteInvalidatedWhileDrawing(self);
 
 // We removed them for YES to indicate entire view, and NO for obvious reasons
    clearInvalidRects(self);
 
-   if(_needsDisplay)
+   if(_needsDisplay){
+    if(_layer!=nil && !isSurfaceLayer(_layer))
+     [_layer setNeedsDisplay];
     [[self window] setViewsNeedDisplay:YES];
+   }
 }
 
 -(void)setNeedsDisplayInRect:(NSRect)rect {
+   noteInvalidatedWhileDrawing(self);
 // We only add rects if its not the entire view
    if(!_needsDisplay || _invalidRects!=NULL){
        NSRect visibleRect = [self visibleRect];
@@ -2015,6 +2240,8 @@ static void clearNeedsDisplay(NSView *self){
    }
 
    _needsDisplay=YES;
+   if(_layer!=nil && !isSurfaceLayer(_layer))
+    [_layer setNeedsDisplayInRect:rect];
    [[self window] setViewsNeedDisplay:YES];
 }
 
@@ -2377,6 +2604,13 @@ static const NSRect *focusDamage;
    if(NSIsEmptyRect(rect))
     return;
 
+   int drawingSlot=drawingViewCount<32 ? drawingViewCount++ : -1;
+
+   if(drawingSlot>=0){
+    drawingViews[drawingSlot].view=self;
+    drawingViews[drawingSlot].invalidated=NO;
+   }
+
    // a view answering -displayLayer: fills its layer that way, as CoreAnimation asks the delegate first (Qt does this)
    BOOL displaysLayer=_layer!=nil && [_layer delegate]==self && [self respondsToSelector:@selector(displayLayer:)];
 
@@ -2386,7 +2620,7 @@ static const NSRect *focusDamage;
       if(displaysLayer)
        [(id)self displayLayer:_layer];
       else
-       [self updateLayer];
+       updateLayerDeferringReleases(self);
 
        NSEnumerator *viewEnumerator = [self _subviewsInDisplayOrderEnumerator];
        NSView *child = nil;
@@ -2424,7 +2658,7 @@ static const NSRect *focusDamage;
       else
            // a layer-backed view that updates its layer itself gets -updateLayer in place of -drawRect:
            if(_layer!=nil && [self wantsUpdateLayer])
-               [self updateLayer];
+               updateLayerDeferringReleases(self);
            else
                _NSAppearanceDrawView(self, ^{ [self drawRect:rect]; });
 
@@ -2446,8 +2680,14 @@ static const NSRect *focusDamage;
    [self _drawLayerContext];
 
     // Don't do anything to interfere with what will be drawn in non-debug mode
+    BOOL invalidatedWhileDrawing=drawingSlot>=0 && drawingViews[drawingSlot].invalidated;
+
+    if(drawingSlot>=0)
+     drawingViewCount--;
+
     if ([NSGraphicsContext inQuartzDebugMode] == NO) {
-        removeRectFromInvalidInVisibleRect(self,rect,visibleRect);
+        if(!invalidatedWhileDrawing)
+         removeRectFromInvalidInVisibleRect(self,rect,visibleRect);
 
         // Rects being drawn are only valid while we redraw
         clearRectsBeingRedrawn(self);

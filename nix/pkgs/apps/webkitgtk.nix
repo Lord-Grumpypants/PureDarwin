@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , cmake
@@ -162,6 +163,8 @@ stdenv.mkDerivation {
 
   meta = with lib; {
     description = "WebKitGTK for PureDarwin with MiniBrowser";
+    # WebCore and WebKit under LGPL 2.1 or later, JavaScriptCore, WTF and others under BSD-2-Clause, as in upstream's licence files
+    license = with licenses; [ lgpl21Plus bsd2 ];
     platforms = platforms.unix;
   };
 }

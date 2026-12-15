@@ -47,7 +47,9 @@ static const declaration sDeclarations[] = {
     { "com.adobe.pdf", "PDF document", "public.data public.composite-content", "pdf", "application/pdf" },
     { "public.url", "URL", "public.data", "", "" },
     { "public.file-url", "file URL", "public.url", "", "" },
-    { "com.apple.web-internet-location", "Web internet location", "public.data", "webloc", "" },
+    { "public.stored-url", "Stored URL", "public.data", "", "" },
+    { "com.apple.internet-location", "Internet location", "public.data public.stored-url", "", "" },
+    { "com.apple.web-internet-location", "Web internet location", "com.apple.internet-location", "webloc", "" },
     { "public.image", "image", "public.data public.content", "", "" },
     { "public.png", "PNG image", "public.image", "png", "image/png" },
     { "public.jpeg", "JPEG image", "public.image", "jpeg jpg jpe", "image/jpeg" },
@@ -104,6 +106,8 @@ const CFStringRef kUTTypePlainText = CFSTR("public.plain-text");
 const CFStringRef kUTTypeUTF8PlainText = CFSTR("public.utf8-plain-text");
 const CFStringRef kUTTypeRTF = CFSTR("public.rtf");
 const CFStringRef kUTTypeHTML = CFSTR("public.html");
+const CFStringRef kUTTypeInternetLocation = CFSTR("com.apple.internet-location");
+const CFStringRef kUTTypeScalableVectorGraphics = CFSTR("public.svg-image");
 const CFStringRef kUTTypeXML = CFSTR("public.xml");
 const CFStringRef kUTTypeURL = CFSTR("public.url");
 const CFStringRef kUTTypeFileURL = CFSTR("public.file-url");
@@ -116,6 +120,24 @@ const CFStringRef kUTTypePDF = CFSTR("com.adobe.pdf");
 const CFStringRef kUTTypeApplicationBundle = CFSTR("com.apple.application-bundle");
 const CFStringRef kUTTypeAudio = CFSTR("public.audio");
 const CFStringRef kUTTypeMovie = CFSTR("public.movie");
+const CFStringRef kUTTypeMPEG4 = CFSTR("public.mpeg-4");
+const CFStringRef kUTTypeMPEG4Audio = CFSTR("public.mpeg-4-audio");
+const CFStringRef kUTTypeUTF16PlainText = CFSTR("public.utf16-plain-text");
+const CFStringRef kUTTypeUTF16ExternalPlainText = CFSTR("public.utf16-external-plain-text");
+const CFStringRef kUTTypeRTFD = CFSTR("com.apple.rtfd");
+const CFStringRef kUTTypeFlatRTFD = CFSTR("com.apple.flat-rtfd");
+const CFStringRef kUTTypeWebArchive = CFSTR("com.apple.webarchive");
+const CFStringRef kUTTypeBMP = CFSTR("com.microsoft.bmp");
+const CFStringRef kUTTypeICO = CFSTR("com.microsoft.ico");
+const CFStringRef kUTTypePICT = CFSTR("com.apple.pict");
+const CFStringRef kUTTypeJPEG2000 = CFSTR("public.jpeg-2000");
+
+// the Info.plist keys of a type declaration
+const CFStringRef kUTExportedTypeDeclarationsKey = CFSTR("UTExportedTypeDeclarations");
+const CFStringRef kUTImportedTypeDeclarationsKey = CFSTR("UTImportedTypeDeclarations");
+const CFStringRef kUTTypeIdentifierKey = CFSTR("UTTypeIdentifier");
+const CFStringRef kUTTypeTagSpecificationKey = CFSTR("UTTypeTagSpecification");
+const CFStringRef kUTTypeIconFileKey = CFSTR("UTTypeIconFile");
 
 static CFStringRef copyString(const char *s)
 {
@@ -291,6 +313,20 @@ CFStringRef UTTypeCopyPreferredTagWithClass(CFStringRef inUTI, CFStringRef inTag
     return copyString(first);
 }
 
+CFArrayRef UTTypeCopyAllTagsWithClass(CFStringRef inUTI, CFStringRef inTagClass)
+{
+    const declaration *d = findIdentifier(inUTI);
+    const char *list = d && inTagClass ? tagList(d, inTagClass) : NULL;
+    if (!list || !*list)
+        return NULL;
+    CFStringRef tags = copyString(list);
+    if (!tags)
+        return NULL;
+    CFArrayRef result = CFStringCreateArrayBySeparatingStrings(kCFAllocatorDefault, tags, CFSTR(" "));
+    CFRelease(tags);
+    return result;
+}
+
 CFStringRef UTTypeCopyDescription(CFStringRef inUTI)
 {
     const declaration *d = findIdentifier(inUTI);
@@ -313,4 +349,28 @@ CFDictionaryRef UTTypeCopyDeclaration(CFStringRef inUTI)
     CFDictionarySetValue(decl, CFSTR("UTTypeDescription"), s);
     CFRelease(s);
     return decl;
+}
+const CFStringRef kUTTypeApplication = CFSTR("com.apple.application");
+const CFStringRef kUTTypeBundle = CFSTR("com.apple.bundle");
+
+const CFStringRef kUTTypeAppleICNS = CFSTR("com.apple.icns");
+const CFStringRef kUTTypeXMLPropertyList = CFSTR("com.apple.xml-property-list");
+const CFStringRef kUTTypeZipArchive = CFSTR("public.zip-archive");
+
+CFArrayRef UTTypeCopyParentIdentifiers(CFStringRef inUTI)
+{
+    const declaration *decl = findIdentifier(inUTI);
+    if (decl == NULL || decl->parents == NULL || decl->parents[0] == '\0')
+        return CFArrayCreate(kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+    CFMutableArrayRef out = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    char parents[256];
+    strlcpy(parents, decl->parents, sizeof(parents));
+    for (char *save = NULL, *tok = strtok_r(parents, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+        CFStringRef str = CFStringCreateWithCString(kCFAllocatorDefault, tok, kCFStringEncodingUTF8);
+        if (str != NULL) {
+            CFArrayAppendValue(out, str);
+            CFRelease(str);
+        }
+    }
+    return out;
 }

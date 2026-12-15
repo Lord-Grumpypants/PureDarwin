@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , darwinCrossToolchain
@@ -5,13 +6,17 @@
 , appleSdk
 , libSystem
 , corefoundation
+, libobjc
 , src
 , coreAudioSrc
+, ffmpegHeaders ? null
 , targetTriple ? "x86_64-apple-darwin20.4"
 }:
 
 # CoreAudio's HAL, a client of coreaudiod, and AudioToolbox over it: AudioQueue, the output audio
-# units, graphs, PCM converters and format queries. AudioUnit.framework re-exports AudioToolbox
+# units, the DLS synth (TinySoundFont, src/Frameworks/AudioToolbox/TinySoundFont), graphs, MIDI sequences
+# and their player, PCM converters and format queries. AudioUnit.framework re-exports AudioToolbox.
+# The synth's default General MIDI bank is the separate fluid-soundfont package
 stdenv.mkDerivation {
   pname = "puredarwin-audiotoolbox";
   version = "0.2";
@@ -29,7 +34,7 @@ stdenv.mkDerivation {
     for h in CoreAudio.h CoreAudioTypes.h AudioHardware.h; do cp ${coreAudioSrc}/$h include/CoreAudio/; done
     cp $src/AudioToolbox.h include/AudioToolbox/
     # the sub-headers Apple splits AudioToolbox and AudioUnit into, each one the whole API here
-    for h in AudioFormat AudioConverter AudioQueue AUGraph MusicDevice AudioComponent; do
+    for h in AudioFormat AudioConverter AudioQueue AUGraph MusicDevice MusicPlayer AudioComponent; do
       echo "#include <AudioToolbox/AudioToolbox.h>" > include/AudioToolbox/$h.h
     done
     for h in AudioUnit AUComponent AudioOutputUnit AudioUnitProperties AudioUnitParameters MusicDevice AudioComponent; do
@@ -37,7 +42,7 @@ stdenv.mkDerivation {
     done
     ln -s ${corefoundation}/include cf-headers/CoreFoundation
 
-    CFLAGS="-isysroot $SDK -mmacosx-version-min=26.5 -O2 -Wall -Iinclude -Icf-headers -I${libSystem}/usr/include"
+    CFLAGS="-isysroot $SDK -mmacosx-version-min=26.5 -O2 -Wall -Iinclude -Icf-headers -I${libSystem}/usr/include ${lib.optionalString (ffmpegHeaders != null) "-I${ffmpegHeaders}/include -DPD_HAVE_LIBAVCODEC_HEADERS=1"}"
     LDFLAGS="-fuse-ld=${nativeLd}/bin/ld -nostdlib -isysroot $SDK -mmacosx-version-min=26.5 \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
       -Wl,-platform_version,macos,26.5,26.5 -L${libSystem}/usr/lib -L${corefoundation}/usr/lib -L. \
@@ -46,15 +51,18 @@ stdenv.mkDerivation {
 
     $CC $CFLAGS -I${coreAudioSrc} -c ${coreAudioSrc}/AudioHardware.c -o AudioHardware.o
     $CC $CFLAGS -I${coreAudioSrc} -c ${coreAudioSrc}/AudioDeviceIO.c -o AudioDeviceIO.o
-    $CC $LDFLAGS $(fw CoreAudio) AudioHardware.o AudioDeviceIO.o -lCoreFoundation -lSystem -o CoreAudio
+    $CC $CFLAGS -I${libobjc}/usr/include -fobjc-runtime=macosx -fno-objc-arc -c ${coreAudioSrc}/CATapDescription.m -o CATapDescription.o
+    $CC $LDFLAGS $(fw CoreAudio) AudioHardware.o AudioDeviceIO.o CATapDescription.o -L${libobjc}/usr/lib -lobjc -lCoreFoundation -lSystem \
+      -o CoreAudio
     ln -s CoreAudio libCoreAudio.dylib
 
     source ${../../lib/pcc.sh}
-    for f in AudioQueue AudioConverter AudioUnit AudioFormat AUGraph; do
-      pcc $CC $CFLAGS -c $src/$f.c -o $f.o
+    for f in AudioQueue AudioConverter AudioUnit AudioFormat AUGraph MusicPlayer AudioServices DLSSynth; do
+      pcc $CC $CFLAGS -I$src -c $src/$f.c -o $f.o
     done
     pcc_wait
-    $CC $LDFLAGS $(fw AudioToolbox) AudioQueue.o AudioConverter.o AudioUnit.o AudioFormat.o AUGraph.o \
+    $CC $LDFLAGS $(fw AudioToolbox) AudioQueue.o AudioConverter.o AudioUnit.o AudioFormat.o AUGraph.o MusicPlayer.o AudioServices.o \
+      DLSSynth.o \
       -lCoreAudio -lCoreFoundation -lSystem -o AudioToolbox
 
     echo "// re-exports only" > empty.c

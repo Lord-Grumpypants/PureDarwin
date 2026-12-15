@@ -511,6 +511,7 @@ static inline uintptr_t
 _objc_decodeTaggedPointer_noPermute(const void * _Nullable ptr)
 {
     uintptr_t value = (uintptr_t)ptr;
+    __asm__("" : "+r"(value));
 #if OBJC_SPLIT_TAGGED_POINTERS
     if ((value & _OBJC_TAG_NO_OBFUSCATION_MASK) == _OBJC_TAG_NO_OBFUSCATION_MASK)
         return value;
@@ -567,16 +568,17 @@ _objc_makeTaggedPointer(objc_tag_index_t tag, uintptr_t value)
 static inline bool 
 _objc_isTaggedPointer(const void * _Nullable ptr)
 {
-    return ((uintptr_t)ptr & _OBJC_TAG_MASK) == _OBJC_TAG_MASK;
+    uintptr_t value = (uintptr_t)ptr;
+    __asm__("" : "+r"(value));
+    return (value & _OBJC_TAG_MASK) == _OBJC_TAG_MASK;
 }
 
 static inline bool
 _objc_isTaggedPointerOrNil(const void * _Nullable ptr)
 {
-    // this function is here so that clang can turn this into
-    // a comparison with NULL when this is appropriate
-    // it turns out it's not able to in many cases without this
-    return !ptr || ((uintptr_t)ptr & _OBJC_TAG_MASK) == _OBJC_TAG_MASK;
+    uintptr_t value = (uintptr_t)ptr;
+    __asm__("" : "+r"(value));
+    return !value || (value & _OBJC_TAG_MASK) == _OBJC_TAG_MASK;
 }
 
 static inline objc_tag_index_t 
@@ -891,6 +893,11 @@ objc_retainAutoreleaseReturnValue(id _Nullable obj)
 OBJC_EXPORT id _Nullable
 objc_retainAutoreleasedReturnValue(id _Nullable obj)
     OBJC_AVAILABLE(10.7, 5.0, 9.0, 1.0, 2.0);
+
+// The caller can claim a +1 value without emitting the ARM64 marker.
+OBJC_EXPORT id _Nullable
+objc_claimAutoreleasedReturnValue(id _Nullable obj)
+    OBJC_AVAILABLE(13.0, 16.0, 16.0, 9.0, 7.0);
 
 // Accept a value returned through a +0 autoreleasing convention for use at +0.
 OBJC_EXPORT id _Nullable

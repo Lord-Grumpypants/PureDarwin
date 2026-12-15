@@ -2,7 +2,7 @@
  * XHCI register/TRB/context definitions, from Intel xHCI spec rev 1.2.
  *
  * Copyright (C) 2026 ravynOS Project. All rights reserved.
- * Copyright (c) 2026 The PureDarwin Project (Vali0004). Written for PureDarwin
+ * Copyright (c) 2026 The PureDarwin Project. Written for PureDarwin
  * from the structure of ravynOS's RavynAHCIPort, and contributed to ravynOS.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -186,6 +186,8 @@ enum {
 #define TRB_CC_STALL          6
 #define TRB_CC_SHORT_PACKET   13
 #define TRB_CC_CONTEXT_STATE  19
+#define TRB_CC_STOPPED        26
+#define TRB_CC_STOPPED_LENGTH 27
 
 // setup stage TRT (transfer type) field, control[17:16]
 #define TRB_SETUP_TRT_NO_DATA     0

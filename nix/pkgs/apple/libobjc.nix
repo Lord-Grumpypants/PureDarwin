@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , darwinCrossToolchain
@@ -40,10 +41,9 @@ let
     "objc-sel-set" "objc-sync" "objc-typeencoding" "objc-weak" "objc-zalloc"
     "Object" "Protocol"
   ];
-  # x86_64 assembly.
+  # Assembly linked into libobjc itself.
   asmSrcs = if targetTriple == "arm64-apple-darwin20.4" then [
     "Messengers.subproj/objc-msg-arm64"
-    "objc-blocktramps-arm64"
     "objc-sel-table"
   ] else if targetTriple == "riscv64-apple-darwin20.4" then [
     # the block trampolines go in their own dylib, see trampSrcs
@@ -56,13 +56,16 @@ let
     "objc-sel-table"
   ] else [
     "Messengers.subproj/objc-msg-x86_64"
-    "objc-blocktramps-x86_64"
     "objc-sel-table"
   ];
   # objc-block-trampolines.mm dlopens these from /usr/lib/libobjc-trampolines.dylib
   # and remaps its __TEXT, so they need a dylib of their own like Apple's
-  trampSrcs = lib.optionals (targetTriple == "riscv64-apple-darwin20.4") [
+  trampSrcs = if targetTriple == "arm64-apple-darwin20.4" then [
+    "objc-blocktramps-arm64"
+  ] else if targetTriple == "riscv64-apple-darwin20.4" then [
     "objc-blocktramps-riscv64"
+  ] else lib.optionals (lib.hasPrefix "x86_64-" targetTriple) [
+    "objc-blocktramps-x86_64"
   ];
 in
 stdenv.mkDerivation {
@@ -80,7 +83,37 @@ stdenv.mkDerivation {
     export DARWIN_SDK_ROOT="${appleSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
 
     O=src/Libraries/objc4
-    PRIV=$O/macosx.internal/System/Library/Frameworks/System.framework/Versions/B/PrivateHeaders
+    # the private headers objc4 includes, from the open source projects in the tree
+    PRIV=privhdr
+    priv() { install -Dm644 "src/$2" "$PRIV/$1"; }
+    L=Libraries/libSystem
+    priv objc-shared-cache.h Libraries/dyld/upstream/include/objc-shared-cache.h
+    priv mach-o/dyld_priv.h Libraries/dyld/upstream/include/mach-o/dyld_priv.h
+    priv _simple.h $L/libplatform/private/_simple.h
+    priv os/lock_private.h $L/libplatform/private/os/lock_private.h
+    priv os/base_private.h $L/pthread/compat-include/os/base_private.h
+    priv crt_externs.h $L/libc/include/crt_externs.h
+    priv os/linker_set.h $L/libc/os/linker_set.h
+    priv os/variant_private.h $L/libc/os/variant_private.h
+    priv os/tsd.h $L/libsystem_kernel/os/tsd.h
+    for h in qos_private spinlock_private tsd_private workqueue_private; do
+      priv pthread/$h.h $L/pthread/private/pthread/$h.h
+    done
+    priv sys/qos_private.h $L/pthread/private/sys/qos_private.h
+    # pthread's tsd_private.h reaches the commpage layout through System/machine/cpu_capabilities.h
+    for a in machine i386 arm riscv; do
+      priv System/$a/cpu_capabilities.h $L/libmalloc/compat-include/System/$a/cpu_capabilities.h
+    done
+    for a in i386 arm riscv; do
+      priv $a/cpu_capabilities.h Kernel/xnu/osfmk/$a/cpu_capabilities.h
+    done
+    priv Block_private.h Kernel/xnu/libkern/libkern/Block_private.h
+    priv kern/restartable.h Kernel/xnu/osfmk/kern/restartable.h
+    priv mach/shared_region.h Kernel/xnu/osfmk/mach/shared_region.h
+    priv os/reason_private.h Kernel/xnu/libkern/os/reason_private.h
+    priv sys/reason.h Kernel/xnu/bsd/sys/reason.h
+    # no crash reporter: PD's stub, the same no-op macros Libc's header gives under LIBC_NO_LIBCRASHREPORTERCLIENT
+    install -Dm644 tools/dyld-cache-builder/include/CrashReporterClient.h $PRIV/CrashReporterClient.h
 
     # Build a self-consistent <objc/*.h> include dir from objc4's own headers,
     # so our sources see the headers matching the runtime we compile (not the

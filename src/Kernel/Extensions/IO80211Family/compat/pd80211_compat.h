@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 /*
  * OpenBSD kernel interfaces that net80211 and its drivers use, built on the
  * xnu kext KPIs. Every net80211 entry point runs under one recursive lock,
@@ -96,6 +97,7 @@ typedef uint64_t	uint64_t_compat;
 // the one lock
 
 void	pd80211_lock(void);
+void	pd80211_purge(const void *, size_t);
 void	pd80211_unlock(void);
 int	pd80211_locked(void);
 #define IPL_NET		0
@@ -254,6 +256,30 @@ void	arc4random_buf(void *, size_t);
 #define M_EXTSIZE(m)	((int)mbuf_maxlen(m))
 // leave room at the front of an empty mbuf
 #define M_RESERVE(m, n)	mbuf_setdata((m), (char *)mbuf_data(m) + (n), 0)
+
+// openbsd's mbuf calls under names of our own. xnu defines m_pullup, m_freem, m_gethdr and
+// others itself, with different behaviour (its m_pullup moves a cluster's first ~296 bytes
+// into a new mbuf), and kc-tools binds an import that two images define to either one
+// (one sorted table, duplicates kept). A driver could get xnu's: the X13s did once the
+// msm kexts left its KC, and qwx's WMI parse broke at byte 296 again
+#define m_gethdr		pd80211_m_gethdr
+#define m_get			pd80211_m_get
+#define m_clget			pd80211_m_clget
+#define m_freem			pd80211_m_freem
+#define m_free			pd80211_m_free
+#define m_adj			pd80211_m_adj
+#define m_copydata		pd80211_m_copydata
+#define m_copyback		pd80211_m_copyback
+#define m_pullup		pd80211_m_pullup
+#define m_prepend		pd80211_m_prepend
+#define m_dup_pkt		pd80211_m_dup_pkt
+#define m_dup_pkthdr		pd80211_m_dup_pkthdr
+#define m_cat			pd80211_m_cat
+#define m_split			pd80211_m_split
+#define m_trailingspace		pd80211_m_trailingspace
+#define m_leadingspace		pd80211_m_leadingspace
+#define m_align			pd80211_m_align
+#define m_makespace		pd80211_m_makespace
 
 struct mbuf	*m_gethdr(int, int);
 struct mbuf	*m_get(int, int);

@@ -10,6 +10,14 @@ NSString * const GCControllerDidConnectNotification = @"GCControllerDidConnectNo
 NSString * const GCControllerDidDisconnectNotification = @"GCControllerDidDisconnectNotification";
 NSString * const GCControllerDidBecomeCurrentNotification = @"GCControllerDidBecomeCurrentNotification";
 NSString * const GCControllerDidStopBeingCurrentNotification = @"GCControllerDidStopBeingCurrentNotification";
+NSString * const GCMouseDidConnectNotification = @"GCMouseDidConnectNotification";
+NSString * const GCMouseDidDisconnectNotification = @"GCMouseDidDisconnectNotification";
+
+// Mouse events are delivered through AppKit. GameController has no mouse provider.
+@implementation GCMouse
++ (NSArray<GCMouse *> *)mice { return @[]; }
++ (GCMouse *)current { return nil; }
+@end
 
 NSString * const GCInputButtonA = @"Button A";
 NSString * const GCInputButtonB = @"Button B";
@@ -99,4 +107,33 @@ const float GCHapticDurationInfinite = INFINITY;
 + (void)stopWirelessControllerDiscovery {}
 - (NSString *)vendorName { return nil; }
 - (NSString *)productCategory { return @"Unknown"; }
+@end
+
+// controller profiles callers test a controller's class against, no controller connects
+@interface GCExtendedGamepad : NSObject
+@end
+@implementation GCExtendedGamepad
+@end
+
+@interface GCXboxGamepad : GCExtendedGamepad
+@end
+@implementation GCXboxGamepad
+@end
+
+@interface GCDualShockGamepad : GCExtendedGamepad
+@end
+@implementation GCDualShockGamepad
+@end
+
+@interface GCDualSenseGamepad : GCExtendedGamepad
+@end
+@implementation GCDualSenseGamepad
+@end
+
+// keyboards reach apps as AppKit key events, none is offered as a game controller device
+@interface GCKeyboard : NSObject
+@end
+@implementation GCKeyboard
++ (GCKeyboard *)coalescedKeyboard { return nil; }
+- (id)keyboardInput { return nil; }
 @end

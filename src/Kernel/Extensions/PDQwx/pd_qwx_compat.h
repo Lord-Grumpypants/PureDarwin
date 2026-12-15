@@ -7,6 +7,16 @@
 extern "C" {
 #endif
 
+// fls(9): the 1-based index of the highest set bit, 0 for none. xnu declares fls() in
+// osfmk/kern/misc_protos.h but exports no _fls to kexts, and the kernel collection bound
+// the import to a panic: qwx_wbm_idle_ring_setup's first call took the X13s down
+static inline int
+pd_qwx_fls(unsigned int mask)
+{
+	return mask == 0 ? 0 : 32 - __builtin_clz(mask);
+}
+#define fls(x)	pd_qwx_fls(x)
+
 // autoconf
 
 struct device {
@@ -66,7 +76,8 @@ typedef struct pd_qwx_dma *bus_dma_tag_t;
 typedef struct {
 	bus_addr_t	ds_addr;
 	bus_size_t	ds_len;
-	void		*_ds_mem;
+	void		*_ds_mem;	// the IOBufferMemoryDescriptor, NULL for dma32
+	void		*_ds_va;	// the dma32 pool's mapping, NULL otherwise
 } bus_dma_segment_t;
 
 struct bus_dmamap {
@@ -76,6 +87,13 @@ struct bus_dmamap {
 	bus_size_t	_dm_size;
 	void		*_dm_cmd;
 	void		*_dm_md;
+	// dma32: the buffer below 4GiB the device sees and what was loaded into it
+	void		*_dm_bounce;
+	bus_addr_t	_dm_bounce_pa;
+	bus_size_t	_dm_bounce_len;
+	void		*_dm_buf;
+	void		*_dm_mbuf;
+	int		_dm_flags;
 	bus_dma_segment_t dm_segs[1];
 };
 typedef struct bus_dmamap *bus_dmamap_t;

@@ -3,6 +3,10 @@
  */
 
 #include <stdint.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOTypes.h>
+#include <IOKit/hid/IOHIDDeviceTypes.h>
+#include <dispatch/dispatch.h>
 
 /*
  * Debug tracing bitmask, referenced by IOHIDLibPrivate.c but defined in one of

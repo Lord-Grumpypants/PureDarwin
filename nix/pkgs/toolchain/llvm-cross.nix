@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , cmake
@@ -6,9 +7,8 @@
 , darwinCrossToolchain
 , nativeLd
 , libSystem
-, libcxxDylib
-, libcxxabiDylib
 , nativeMesonTools
+, ldid
 , llvmSrc
 , llvmVersion
 , nativeTblgen
@@ -45,11 +45,13 @@ stdenv.mkDerivation {
   configurePhase = ''
     runHook preConfigure
 
+    # libc++ and libc++abi link through the SDK tbds and headers, so a change to their
+    # implementations does not rebuild LLVM
     mkdir -p sdk
     export DARWIN_SDK_ROOT="${appleSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
 
     commonFlags="-isysroot $DARWIN_SDK_ROOT -mmacosx-version-min=26.5 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -I${libSystem}/usr/include"
-    linkFlags="-isysroot $DARWIN_SDK_ROOT -mmacosx-version-min=26.5 -fuse-ld=${nativeLd}/bin/ld -nostdlib -L${libSystem}/usr/lib -L${libcxxDylib}/usr/lib -L${libcxxabiDylib}/usr/lib -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib -Wl,-platform_version,macos,26.5,26.5 -lc++ -lc++abi -lSystem"
+    linkFlags="-isysroot $DARWIN_SDK_ROOT -mmacosx-version-min=26.5 -fuse-ld=${nativeLd}/bin/ld -nostdlib -L${libSystem}/usr/lib -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib -Wl,-platform_version,macos,26.5,26.5 -lc++ -lc++abi -lSystem"
 
     cmake -B build -G Ninja llvm \
       -DCMAKE_SYSTEM_NAME=Darwin \
@@ -60,7 +62,7 @@ stdenv.mkDerivation {
       -DCMAKE_RANLIB=${darwinCrossToolchain}/bin/${targetTriple}-ranlib \
       -DCMAKE_INSTALL_NAME_TOOL=${nativeMesonTools}/bin/install_name_tool \
       -DCMAKE_C_FLAGS="$commonFlags" \
-      -DCMAKE_CXX_FLAGS="$commonFlags -nostdinc++ -I${libcxxDylib}/usr/include/c++/v1" \
+      -DCMAKE_CXX_FLAGS="$commonFlags -nostdinc++ -I$DARWIN_SDK_ROOT/usr/include/c++/v1" \
       -DCMAKE_EXE_LINKER_FLAGS="$linkFlags" \
       -DCMAKE_SHARED_LINKER_FLAGS="$linkFlags" \
       -DCMAKE_INSTALL_PREFIX=$out/usr \
@@ -161,6 +163,11 @@ LLVMCONFIG
         [ -e "$other" ] || continue
         "$INT" -change "@rpath/$base" "/usr/lib/$base" "$other" 2>/dev/null || true
       done
+    done
+
+    for dylib in "$out"/usr/lib/*.dylib; do
+      [ -f "$dylib" ] && [ ! -L "$dylib" ] || continue
+      ${ldid}/bin/ldid -S "$dylib"
     done
 
     runHook postInstall

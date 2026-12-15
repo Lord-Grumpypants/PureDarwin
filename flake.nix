@@ -39,20 +39,18 @@
           appleSdk = basePkgs.callPackage ./nix/pkgs/toolchain/apple-sdk-pinned.nix {
             migcom = sdkMigcom;
           };
-          pkgs = basePkgs.extend (_: _: { inherit appleSdk; });
+          appleSdkXcode = basePkgs.callPackage ./nix/pkgs/toolchain/apple-sdk-xcode.nix { inherit appleSdk; };
+          # pdSourceRevision: the commit an image's install manifest names (image.nix)
+          pkgs = basePkgs.extend (_: _: {
+            inherit appleSdk;
+            pdSourceRevision = self.shortRev or self.dirtyShortRev or "unknown";
+          });
           isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
-          # fbDOOM (GPL, opt-in - see src/Userspace/fbdoom/CMakeLists.txt) is
-          # an external checkout, not a flake input: point PUREDARWIN_FBDOOM_SOURCE_ENV
-          # at it (requires --impure). Mirrors the SDK tarball's requireFile
-          # pattern - never hardcode a personal machine path into this file.
-          fbdoomExternalSrcEnv = builtins.getEnv "PUREDARWIN_FBDOOM_SOURCE_ENV";
           # Component source trees (see nix/sources.nix).
           sources = import ./nix/sources.nix {
-            inherit pkgs sourceWith sourceWithExtraFilter frameworkHeadersOnly libSystemSourcePaths fbdoomExternalSrcEnv;
+            inherit pkgs sourceWith sourceWithExtraFilter frameworkHeadersOnly libSystemSourcePaths;
           };
           inherit (sources)
-            fbdoomExternalSrc
-            chocolateDoomPatchedSrc
             kernelSource
             libSystemSource
             kextsSource
@@ -60,7 +58,6 @@
             kextsOnlyFiles
             kextsOnlySource
             userlandSource
-            fbdoomSource
             cctoolsSource
             coreFoundationSource
             coreServicesSource
@@ -113,6 +110,10 @@
               inherit libtapi iig;
               inherit corecryptoSrc;
             };
+          # ctfconvert, ctfmerge and ctf_insert for the build host, the kernel's CTF for dtrace
+          dtraceCtfHost = pkgs.callPackage ./nix/pkgs/toolchain/dtrace-ctf-host.nix { inherit nativeLd; };
+          # dyld-1335's shared cache builder for the build host
+          pdCacheBuilder = pkgs.callPackage ./nix/pkgs/toolchain/pd-cache-builder.nix { llvmPackages = pkgs.llvmPackages_19; };
           # Not actually a *cross* toolchain on Darwin - the wrappers pin the
           # target triple, the pinned SDK and the linker, which is what every
           # consumer wants on either host. toolchain.nix is built from nixpkgs'
@@ -224,6 +225,8 @@
             "tools/cctools/libmacho/arch.c"
             # mach-o/utils.h (macOS 13) arch-name helpers, over that same table.
             "tools/cctools/libmacho/utils.c"
+            # getsectbynamefromheaderwithswap needs swap_section and friends
+            "tools/cctools/libmacho/swap.c"
             "tools/cctools/include/mach-o/utils.h"
             "tools/cctools/include/mach-o/arch.h"
             "tools/cctools/include/stuff/openstep_mach.h"
@@ -296,16 +299,7 @@
           dbusBuild = pd.x86_64.dbus;
           libxml2Build = pd.x86_64.libxml2;
           atspi2CoreBuild = pd.x86_64.atspi2Core;
-          libwapcapletBuild = pd.x86_64.libwapcaplet;
-          libparserutilsBuild = pd.x86_64.libparserutils;
-          libnsutilsBuild = pd.x86_64.libnsutils;
-          libnsgifBuild = pd.x86_64.libnsgif;
-          libnsbmpBuild = pd.x86_64.libnsbmp;
           libutf8procBuild = pd.x86_64.libutf8proc;
-          libhubbubBuild = pd.x86_64.libhubbub;
-          libcssBuild = pd.x86_64.libcss;
-          libdomBuild = pd.x86_64.libdom;
-          netsurfBuild = pd.x86_64.netsurf;
           libepoxyBuild = pd.x86_64.libepoxy;
           pdVirglShimBuild = pd.x86_64.pdVirglShim;
           mesaBuild = pd.x86_64.mesaBuild;
@@ -341,6 +335,7 @@
           # configure link tests fail without it. Same configuration as llvm-cross, only this tool
           dsymutilBuild = llvmCrossBuild.overrideAttrs (old: {
             pname = "puredarwin-dsymutil";
+            meta = old.meta or { } // { license = pkgs.llvmPackages_21.llvm.meta.license; };
             buildPhase = "ninja -C build dsymutil";
             # libLLVM is found at /usr/lib in the image, as llvm-cross stamps it, never through an rpath
             installPhase = ''
@@ -351,9 +346,7 @@
           llvmCrossBuild =
             pkgs.callPackage ./nix/pkgs/toolchain/llvm-cross.nix {
               inherit darwinCrossToolchain nativeLd;
-              libSystem = libSystemBuild;
-              libcxxDylib = libcxxDylibBuild;
-              libcxxabiDylib = libcxxabiDylibBuild;
+              libSystem = pd.x86_64.libSystemLink;
               nativeMesonTools = nativeMesonToolsDir;
               llvmSrc = pkgs.llvmPackages_21.libllvm.monorepoSrc;
               llvmVersion = pkgs.llvmPackages_21.llvm.version;
@@ -383,9 +376,7 @@
           clangCrossBuild =
             pkgs.callPackage ./nix/pkgs/toolchain/clang-cross.nix {
               inherit darwinCrossToolchain nativeLd;
-              libSystem = libSystemBuild;
-              libcxxDylib = libcxxDylibBuild;
-              libcxxabiDylib = libcxxabiDylibBuild;
+              libSystem = pd.x86_64.libSystemLink;
               nativeMesonTools = nativeMesonToolsDir;
               llvm = llvmCrossBuild;
               llvmSrc = pkgs.llvmPackages_21.libllvm.monorepoSrc;
@@ -480,6 +471,7 @@
           systemFontsBuild = pd.x86_64.systemFonts;
           sharedMimeInfoBuild = pd.x86_64.shared-mime-info;
           minibrowserAppBuild = pd.x86_64.minibrowser-app;
+          webAppBuild = pd.x86_64.web;
           # Wayland-only image: cairo/dbus/mesa each bake an libX11 path into
           # their output unless their X11 backends are configured out.
           cairoNoxBuild = pd.x86_64.cairoNox;
@@ -493,7 +485,6 @@
           # librsvg takes an explicit deps list rather than a cairo argument, so
           # the nox cairo has to be substituted into it by hand.
           librsvgNoxBuild = pd.x86_64.librsvgNox;
-          netsurfNoxBuild = pd.x86_64.netsurfNox;
           libepoxyNoxBuild = pd.x86_64.libepoxyNox;
           fastfetchNoxBuild = pd.x86_64.fastfetchNox;
           harfbuzzNoxBuild = pd.x86_64.harfbuzzNox;
@@ -512,6 +503,7 @@
           libgbmBuild = pd.x86_64.libgbm;
           libdrmBuild = pd.x86_64.libdrm;
           libdrmAmdgpuBuild = pd.x86_64.libdrmAmdgpu;
+          libvaBuild = pd.x86_64.libva;
           libelfBuild = pd.x86_64.libelf;
           jsoncBuild = pd.x86_64.jsonc;
           xwaylandBuild = pd.x86_64.xwayland;
@@ -715,7 +707,7 @@
           fltkBuild = pd.x86_64.fltk;
           mkSharedXorgLib = args: pkgs.callPackage ./nix/pkgs/x11/xorg-cross-lib.nix ({
             inherit darwinCrossToolchain nativeLd;
-            libSystem = libSystemBuild;
+            libSystem = pd.x86_64.libSystemLink;
             nativeMesonTools = nativeMesonToolsDir;
             guestPrefix = true;
             shared = true;
@@ -778,6 +770,11 @@
               waylandProtocols = waylandProtocolsBuild;
               waylandScanner = waylandScannerBuild;
             };
+          # the same on the stock libdrm and /dev/dri/renderD128, no libdrm-virtgpu
+          mesaVenusDrmBuild = mesaVenusWaylandBuild.override {
+            directDrm = true;
+            libdrmVirtgpu = pd.x86_64.libdrm;
+          };
           venusTestsNoxBuild = pd.x86_64.venusTestsNox;
           # the Metal demos on the same loader, GLFW dlopens its window system, so Wayland needs no x11 libraries
           metalPdNoxBuild = pd.x86_64.metalPdNox;
@@ -845,10 +842,7 @@
               swiftToolchain = swiftToolchain;
               wirelessDiagnosticsSource = wirelessDiagnosticsSource;
               cctoolsSource = cctoolsSource;
-              chocolateDoomPatchedSrc = chocolateDoomPatchedSrc;
               diskArbitrationSource = diskArbitrationSource;
-              fbdoomExternalSrc = fbdoomExternalSrc;
-              fbdoomSource = fbdoomSource;
               iokitCFSource = iokitCFSource;
               linux614Src = linux614Src;
               mkSharedXorgLib = mkSharedXorgLib;
@@ -992,14 +986,7 @@
             corefoundation = coreFoundationArm64Build;
             foundation = foundationArm64Build;
           };
-          frameworkCompatArm64Build = frameworkCompatBuild.override {
-            darwinCrossToolchain = arm64CrossToolchain;
-            targetTriple = "arm64-apple-darwin20.4";
-            libSystem = arm64.libSystemArm64Build;
-            corefoundation = coreFoundationArm64Build;
-            foundation = foundationArm64Build;
-            swiftRuntime = swiftRuntimeArm64Build;
-          };
+          frameworkCompatArm64Build = arm64.pdArm64."framework-compat";
           protocolBufferBuild = pd.x86_64.protocolBuffer;
           wirelessDiagnosticsBuild = pd.x86_64.wirelessDiagnostics;
           iokitBuild = pd.x86_64.iokit;
@@ -1024,7 +1011,6 @@
             inherit armv6CrossToolchain;
             inherit coreFoundationBuild;
             inherit darwinCrossToolchain;
-            inherit fbdoomSource;
             inherit foundationSource;
             inherit hostOtoolBuild;
             inherit i3statusShimBuild;
@@ -1055,7 +1041,7 @@
             inherit wineToolsBuild;
             inherit fexWow64Build;
             mingwAarch64Cc = mingwAarch64.cc;
-            mingwArm64ecCc = mingwAarch64.arm64ecCc;
+            mingwArm64ecCc = mingwAarch64.arm64ecBin;
             inherit waylandScannerBuild;
             inherit waylandProtocolsBuild;
             inherit diskArbitrationSource;
@@ -1073,6 +1059,7 @@
               xfce4TerminalArm64;
           };
           inherit (arm64)
+            pdpolyglotArm64Build
             atspi2CoreArm64Build
             autoconfArm64Build
             automakeArm64Build
@@ -1085,6 +1072,7 @@
             fastfetchArm64Build
             fastfetchNoGLArm64Build
             vmprobeArm64Build
+            panfrostprobeArm64Build
             fltkArm64Build
             foundationArm64Build
             fribidiArm64Build
@@ -1095,24 +1083,15 @@
             i3Arm64Build
             ioregArm64Build
             libXftArm64Build
-            libcssArm64Build
             libcurlDylibArm64Build
             libcxxTestArm64Build
-            libdomArm64Build
             libepoxyArm64Build
             libfontencArm64Build
-            libhubbubArm64Build
-            libnsbmpArm64Build
-            libnsgifArm64Build
-            libnsutilsArm64Build
-            libparserutilsArm64Build
             libutf8procArm64Build
-            libwapcapletArm64Build
             libzDylibArm64Build
             mesaArm64Build
             mesaDemosArm64Build
             migcomDarwinArm64Build
-            netsurfArm64Build
             openglFrameworkArm64Build
             opensshArm64Build
             pangoArm64Build
@@ -1240,6 +1219,13 @@
             libdrmPdpvrArm64Build
             libdrmDriArm64Build
             mesaMsmArm64Build
+            mesaPanfrostNativeTools
+            mesaPanfrostArm64Build
+            pdgltriPanfrostArm64Build
+            pdglspinPanfrostArm64Build
+            sun50iGlRootArm64Bundle
+            sun50iDhcpArm64Bundle
+            mesaAsahiArm64Build
             neuwldMsmArm64Build
             neuswcMsmArm64Build
             argonMsmArm64Bundle
@@ -1263,7 +1249,15 @@
             finderMsmArm64Build
             calculatorMsmArm64Build
             argonDesktopMsmArm64Bundle
+            settingsMsmArm64Build
+            systemInformationMsmArm64Build
+            loginwindowMsmArm64Build
+            argonDesktopSc8280xpArm64Packages
             pdgltriMsmArm64Build
+            a690GlArm64Bundle
+            a690VkArm64Bundle
+            vulkanCtsArm64Build
+            a690CtsArm64Bundle
             mesaPvrNativeToolsBuild
             mesaPowervrArm64Build
             vulkanLoaderArm64Build
@@ -1324,21 +1318,20 @@
             kernelArm64Sc8280xpDebugBuild
             kernelArm64Sdm670Build
             kernelArm64Virt4kDebugBuild
-            kernelArm32Bcm2835Build
-            kernelArm32Bcm2835DebugBuild
-            kernelArm32Bcm2835DevBuild
-            kextsArm32Bcm2835Build
             compilerRtArmv6Build
             libSystemArmv6Build
             userlandArm32Bcm2835Build
             kextsArm64Build
             splitBaseSystemArm64VirtMinimal
             splitBaseSystemArm64VirtMinimalRelease
+            splitBaseSystemArm64VirtUserland
+            splitBaseSystemArm64Sc8280xp
             splitBaseSystemArm64VirtWayland
             imageExtraPackageSetArm64
             imageExtraPackagesArm64Nox
-            imageExtraPackagesArm64Sg2002
-            splitBaseSystemArm64Sg2002
+            imageExtraPackagesArm64Configd
+            imageExtraPackagesArm64Sc8280xp
+            sudoArm64Build
             ;
           # The XFCE desktop is instantiated in this file (it needs both the
           # arm64 builds and the shared sources), so it is appended here rather
@@ -1348,6 +1341,9 @@
             garconArm64 exoArm64 xfwm4Arm64 xfdesktopArm64 thunarArm64
             # /usr/lib/swift and the Foundation path Xcode-built apps link
             swiftRuntimeArm64Build frameworkCompatArm64Build
+            arm64.pdArm64.swiftSupplemental
+            arm64.pdArm64.swiftFoundation
+            arm64.pdArm64.swiftFoundationOverlay
           ];
           certificatesBundleBuild = pd.x86_64.certificates-bundle;
           opensslThreadsBuild = pd.x86_64.opensslThreads;
@@ -1451,7 +1447,6 @@
           launchctlBuild = pd.x86_64.launchctl;
           launchdBuild = pd.x86_64.launchd;
           libSystemBuild = pd.x86_64.libSystem;
-          fbdoomBuild = pd.x86_64.fbdoom;
           kernelBuild = mkPureDarwinBuild {
             pname = "puredarwin-kernel";
             src = kernelSource;
@@ -1460,7 +1455,20 @@
             installUserland = false;
             installKernel = true;
             xnuKernelConfig = "RELEASE";
+            # kernel types for dtrace's translators, the tools only build on a Linux host for now
+            extraCmakeFlags = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux
+              [ "-DPUREDARWIN_XNU_CTF_TOOLS=${dtraceCtfHost}/bin" ];
           };
+          # the release kernel's dSYM, for lldb and xnu's lldbmacros on the host; its symbols
+          # match the KC kernel's addresses, lldb needs it loaded by file
+          kernelDsymBuild = kernelBuild.overrideAttrs (old: {
+            pname = "puredarwin-kernel-dsym";
+            postInstall = (old.postInstall or "") + ''
+              rm -rf "''${out:?}"/*
+              find build-nix -name 'kernel*.dSYM' -type d -prune -exec cp -R '{}' $out/ ';'
+              [ -n "$(ls $out)" ] || { echo "no kernel dSYM in the build" >&2; exit 1; }
+            '';
+          });
           kernelDebugBuild = mkPureDarwinBuild {
             pname = "puredarwin-kernel-debug";
             src = kernelSource;
@@ -1721,7 +1729,9 @@
             chmod -R u+w drivers/gpu/drm/nouveau
           '';
           # a drm kext's own slice of the tree, so edits to other kexts leave it alone
-          drmKextSource = kexts:
+          drmKextSource = kexts: drmKextSourceWith kexts [ ];
+          # extra: header-only directories, which the root project then does not add as kexts
+          drmKextSourceWith = kexts: extra:
             let
               fs = lib.fileset;
               headers = dir: fs.fileFilter (f: f.hasExt "h" || f.hasExt "hpp") (./. + "/${dir}");
@@ -1738,7 +1748,8 @@
                 (headers "src/Kernel/Extensions/IOPCIFamily/include")
                 # fbsdkpi links its IOKit/network shim to these
                 (headers "src/Kernel/Extensions/IONetworkingFamily")
-              ] ++ map (k: ./. + "/src/Kernel/Extensions/${k}") kexts);
+              ] ++ map (k: ./. + "/src/Kernel/Extensions/${k}") kexts
+                ++ map (d: headers "src/Kernel/Extensions/${d}") extra);
             };
           # the root project adds every kext, so skip the directories this slice leaves out
           drmKextPostPatch = ''
@@ -1813,9 +1824,11 @@
             extraCmakeFlags = [ "-DPD_DRMKMOD_DIR=${drmKmodAllSrc}" "-DPD_NVIDIA_UVM_DIR=${pd.x86_64.nvidiaUvmSrc}" ];
             ninjaFlags = [ "-k" "0" ];
           };
+          # meta.license and the WHENCE licence files of a firmware package made from linux-firmware
+          linuxFirmwareLicence = pkgs.callPackage ./nix/licences/linux-firmware.nix { };
           # gsp firmware for turing (tu1xx), ampere ga10x (ga107 is the rtx 2050) and ada ad10x, only
           # the 535.113.01 release linux 6.14's nouveau asks for. fermi needs none.
-          nouveauFirmware = pkgs.runCommand "puredarwin-nouveau-firmware" { } ''
+          nouveauFirmware = pkgs.runCommand "puredarwin-nouveau-firmware" (linuxFirmwareLicence [ "LICENCE.nvidia" ]) ''
             fw=$out/Library/Firmware/nvidia
             mkdir -p $fw
             src=${pkgs.linux-firmware}/lib/firmware/nvidia
@@ -1841,6 +1854,7 @@
           '';
           # board device trees, built out of tree from the linux 6.14 tarball
           dtbTegra210P2371_2180 = pd.x86_64.dtbTegra210P2371_2180;
+          dtbSc8280xpX13s = pd.x86_64.dtbSc8280xpX13s;
           # the gm20b slice of it for the jetson tx1's ramdisk, which has no room for the gsp images
           nouveauFirmwareGm20b = pkgs.runCommand "puredarwin-nouveau-firmware-gm20b" { } ''
             mkdir -p $out/Library/Firmware/nvidia
@@ -1908,6 +1922,19 @@
             extraCmakeFlags = [ "-DPD_DRMKMOD_DIR=${drmKmodAllSrc}" ];
             ninjaFlags = [ "-k" "0" ];
           };
+          # virtio-gpu as a drm device, the virtgpu uapi over IOVirtIOGPU
+          drmVirtioBuild = mkDrmKext [ "PDDRMvirtio" ] {
+            src = drmKextSourceWith [ "PDDRMvirtio" ] [ "IOVirtIOGPU" "IOVirtIOFamily" ];
+            pname = "puredarwin-drm-virtio";
+            buildTargets = [ "PDDRMvirtio.kext" ];
+            enableUserspace = false;
+            installUserland = false;
+            installKernel = false;
+            installKexts = true;
+            installKextNames = [ "PDDRMvirtio.kext" ];
+            extraCmakeFlags = [ "-DPD_DRMKMOD_DIR=${drmKmodAllSrc}" ];
+            ninjaFlags = [ "-k" "0" ];
+          };
           # the adreno drm driver for arm64, the fbsdkpi layer's first arm64 user
           drmMsmArm64Build = mkDrmKext [ "PDDRMmsm" "PDDRMDri" ] {
             pname = "puredarwin-drm-msm-arm64";
@@ -1917,6 +1944,21 @@
             installKernel = false;
             installKexts = true;
             installKextNames = [ "PDDRMmsm.kext" "PDDRMDri.kext" ];
+            enableIOGraphicsFamily = true;
+            puredarwinArch = "arm64";
+            inherit arm64CrossToolchain;
+            extraCmakeFlags = [ "-DPD_DRMKMOD_DIR=${drmKmodSrc}" ];
+            ninjaFlags = [ "-k" "0" ];
+          };
+          # the h616/h618 mali-g31 over the panfrost uapi, opt-in with the pdpanfrost=1 boot-arg
+          drmPanfrostArm64Build = mkDrmKext [ "PDDRMpanfrost" "PDDRMDri" ] {
+            pname = "puredarwin-drm-panfrost-arm64";
+            buildTargets = [ "PDDRMpanfrost.kext" "PDDRMDri.kext" ];
+            enableUserspace = false;
+            installUserland = false;
+            installKernel = false;
+            installKexts = true;
+            installKextNames = [ "PDDRMpanfrost.kext" "PDDRMDri.kext" ];
             enableIOGraphicsFamily = true;
             puredarwinArch = "arm64";
             inherit arm64CrossToolchain;
@@ -1951,9 +1993,10 @@
             inherit
               kcGpuBuild gpuDefaultPackages;
             tegra210Dtb = dtbTegra210P2371_2180;
+            x13sDtb = dtbSc8280xpX13s;
             mesaDefaultBuild = mesaGpuBuild;
             inherit
-              utilityAppBuilds nixPortPackages darwinCrossToolchain exoBuild llvmCrossBuild mesaVenusWaylandBuild fbdoomExternalSrc garconBuild imageExtraPackagesArm64 imageExtraPackagesArm64Nox imageExtraPackagesArm64Sg2002 splitBaseSystemArm64Sg2002 iographicsBuild asmjitTestArm64Build isDarwin kc-tools kernelArm64Build kernelArm64VirtBuild kernelArm64VirtDebugBuild kernelArm64VirtAmpBuild kernelArm64T8010Build kernelArm64T8010DebugBuild kernelArm64S8000Build kernelArm64S8000DebugBuild kernelArm64T8103Build kernelArm64T8103DebugBuild kernelArm64Bcm2837Build kernelArm64Bcm2837DebugBuild kernelArm64Sun50iBuild kernelArm64Sun50iDebugBuild kernelArm64Sc8280xpBuild kernelArm64Sc8280xpDebugBuild kernelArm64Sdm670Build kernelArm64Virt4kDebugBuild kernelArm32Bcm2835Build kernelArm32Bcm2835DebugBuild kernelArm32Bcm2835DevBuild kextsArm32Bcm2835Build compilerRtArmv6Build kernelBuild kernelDebugBuild kernelSource kextsArm64Build drmMsmArm64Build kextsBuild drmNouveauArm64Build nouveauFirmwareGm20b tegra210XusbFirmware tx1GlRootArm64Bundle tx1DesktopArm64Bundle pdadbdArm64Build lib libiconvArm64Build libxfce4uiBuild libxfce4utilBuild libxfce4windowingBuild migcomDarwinBuild mkPureDarwinBuild clangCrossBuild dsymutilBuild kcToolsGuestBuild nativeLd pkgs splitBaseSystemArm64VirtMinimal splitBaseSystemArm64VirtMinimalRelease splitBaseSystemArm64VirtWayland system fastfetchNoGLArm64Build foundationArm64Build vmprobeArm64Build toyboxArm64Build thunarBuild xfce4AppfinderBuild xfce4PanelBuild xfce4SessionBuild xfce4SettingsBuild xfce4TerminalBuild xfconfBuild xfdesktopBuild xfwm4Build xnu-loader xnuHeadersBuild xnuHeadersArm64Build xxdBuild zshArm64Build;
+              utilityAppBuilds nixPortPackages darwinCrossToolchain exoBuild llvmCrossBuild mesaVenusWaylandBuild garconBuild imageExtraPackagesArm64 imageExtraPackagesArm64Nox imageExtraPackagesArm64Configd imageExtraPackagesArm64Sc8280xp sudoArm64Build iographicsBuild asmjitTestArm64Build pdpolyglotArm64Build isDarwin kc-tools kernelArm64Build kernelArm64VirtBuild kernelArm64VirtDebugBuild kernelArm64VirtAmpBuild kernelArm64T8010Build kernelArm64T8010DebugBuild kernelArm64S8000Build kernelArm64S8000DebugBuild kernelArm64T8103Build kernelArm64T8103DebugBuild kernelArm64Bcm2837Build kernelArm64Bcm2837DebugBuild kernelArm64Sun50iBuild kernelArm64Sun50iDebugBuild kernelArm64Sc8280xpBuild kernelArm64Sc8280xpDebugBuild kernelArm64Sdm670Build kernelArm64Virt4kDebugBuild compilerRtArmv6Build kernelBuild kernelDebugBuild kernelDsymBuild kernelSource kextsArm64Build drmMsmArm64Build a690GlArm64Bundle a690VkArm64Bundle vulkanCtsArm64Build a690CtsArm64Bundle argonMsmArm64Bundle argonDesktopMsmArm64Bundle argonDesktopSc8280xpArm64Packages drmPanfrostArm64Build kextsBuild drmNouveauArm64Build nouveauFirmwareGm20b tegra210XusbFirmware tx1GlRootArm64Bundle tx1DesktopArm64Bundle pdadbdArm64Build lib libiconvArm64Build libxfce4uiBuild libxfce4utilBuild libxfce4windowingBuild migcomDarwinBuild mkPureDarwinBuild clangCrossBuild dsymutilBuild kcToolsGuestBuild nativeLd pkgs splitBaseSystemArm64VirtMinimal splitBaseSystemArm64VirtMinimalRelease splitBaseSystemArm64Sc8280xp splitBaseSystemArm64VirtUserland splitBaseSystemArm64VirtWayland system fastfetchNoGLArm64Build foundationArm64Build vmprobeArm64Build panfrostprobeArm64Build sun50iGlRootArm64Bundle sun50iDhcpArm64Bundle toyboxArm64Build thunarBuild xfce4AppfinderBuild xfce4PanelBuild xfce4SessionBuild xfce4SettingsBuild xfce4TerminalBuild xfconfBuild xfdesktopBuild xfwm4Build xnu-loader xnuHeadersBuild xnuHeadersArm64Build xxdBuild zshArm64Build;
           };
           inherit (imageContents)
             fullBuild
@@ -2014,6 +2057,7 @@
             };
             darwin-cross-toolchain = darwinCrossToolchain;
             native-ld = nativeLd;
+            pd-cache-builder = pdCacheBuilder;
             libsystem = libSystemBuild;
             libcxxabi-dylib = libcxxabiDylibBuild;
             libcxx-dylib = libcxxDylibBuild;
@@ -2113,10 +2157,6 @@
             iokit-armv6 = arm64.iokitArmv6Build;
             launchd-armv6 = arm64.launchdArmv6Build;
             compiler-rt-armv6 = arm64.compilerRtArmv6Build;
-            kernel-arm32-bcm2835 = arm64.kernelArm32Bcm2835Build;
-            kernel-arm32-bcm2835-debug = arm64.kernelArm32Bcm2835DebugBuild;
-            kernel-arm32-bcm2835-dev = arm64.kernelArm32Bcm2835DevBuild;
-            kexts-arm32-bcm2835 = arm64.kextsArm32Bcm2835Build;
             zlib-arm64 = xvfbZlibArm64Build;
             toybox-arm64 = toyboxArm64Build;
             pdadbd-arm64 = pdadbdArm64Build;
@@ -2156,7 +2196,9 @@
             llvm-arm64 = llvmCrossArm64Build;
             airjitd = airjitdArm64Build;
             air2spv = pkgs.callPackage ./nix/pkgs/gpu/air2spv.nix { };
-            metal-window = pkgs.callPackage ./nix/pkgs/gpu/metal-window.nix { };
+            metal-window = pkgs.callPackage ./nix/pkgs/gpu/metal-window.nix {
+              mslc = pkgs.callPackage ./nix/pkgs/gpu/mslc.nix { };
+            };
             indium-pd = pkgs.callPackage ./nix/pkgs/gpu/indium-pd.nix { };
             compiler-rt-arm64 = compilerRtArm64Build;
             wine-arm64 = wineArm64Build;
@@ -2211,6 +2253,8 @@
             mesa-pvr-native-tools = mesaPvrNativeToolsBuild;
             mesa-powervr-arm64 = mesaPowervrArm64Build;
             mesa-msm-arm64 = mesaMsmArm64Build;
+            a690-vk-arm64 = a690VkArm64Bundle;
+            mesa-asahi-arm64 = mesaAsahiArm64Build;
             neuswc-msm-arm64 = neuswcMsmArm64Build;
             argon-msm-arm64 = argonMsmArm64Bundle;
             foot-arm64 = footArm64Build;
@@ -2232,6 +2276,8 @@
             argon-virt-arm64 = arm64.argonVirtArm64Bundle;
             argon-qemu-arm64 = arm64.argonQemuArm64Bundle;
             pdgltri-msm-arm64 = pdgltriMsmArm64Build;
+            mesa-panfrost-arm64 = mesaPanfrostArm64Build;
+            pdgltri-panfrost-arm64 = pdgltriPanfrostArm64Build;
             mesa-nouveau-arm64 = mesaNouveauArm64Build;
             pdgltri-nouveau-arm64 = pdgltriNouveauArm64Build;
             vulkan-loader-arm64 = vulkanLoaderArm64Build;
@@ -2326,28 +2372,20 @@
             gtk3-nox = gtk3NoxBuild;
             shared-mime-info = sharedMimeInfoBuild;
             minibrowser-app = minibrowserAppBuild;
+            web = webAppBuild;
             harfbuzz-arm64 = harfbuzzArm64Build;
             i3-arm64 = i3Arm64Build;
             ioreg-arm64 = ioregArm64Build;
             libXft-arm64 = libXftArm64Build;
-            libcss-arm64 = libcssArm64Build;
             libcurlDylib-arm64 = libcurlDylibArm64Build;
             libcxxTest-arm64 = libcxxTestArm64Build;
-            libdom-arm64 = libdomArm64Build;
             libepoxy-arm64 = libepoxyArm64Build;
             libfontenc-arm64 = libfontencArm64Build;
-            libhubbub-arm64 = libhubbubArm64Build;
-            libnsbmp-arm64 = libnsbmpArm64Build;
-            libnsgif-arm64 = libnsgifArm64Build;
-            libnsutils-arm64 = libnsutilsArm64Build;
-            libparserutils-arm64 = libparserutilsArm64Build;
             libutf8proc-arm64 = libutf8procArm64Build;
-            libwapcaplet-arm64 = libwapcapletArm64Build;
             libzDylib-arm64 = libzDylibArm64Build;
             mesa-arm64 = mesaArm64Build;
             mesaDemos-arm64 = mesaDemosArm64Build;
             migcomDarwin-arm64 = migcomDarwinArm64Build;
-            netsurf-arm64 = netsurfArm64Build;
             openglFramework-arm64 = openglFrameworkArm64Build;
             openssh-arm64 = opensshArm64Build;
             pango-arm64 = pangoArm64Build;
@@ -2444,6 +2482,9 @@
             granite-ridge = [ "gc_10_3_6" "psp_13_0_5" "sdma_5_2_6" "dcn_3_1_5" "vcn_3_1_2" ];
             mendocino = [ "gc_10_3_7" "psp_13_0_8" "sdma_5_2_7" "dcn_3_1_6" "vcn_3_1_2" ];
             # navi 2x and renoir predate ip discovery, their firmware files carry the codename
+            navi10 = [ "navi10_" ];
+            navi12 = [ "navi12_" ];
+            navi14 = [ "navi14_" ];
             navi21 = [ "sienna_cichlid" ];
             navi22 = [ "navy_flounder" ];
             navi23 = [ "dimgrey_cavefish" ];
@@ -2451,6 +2492,10 @@
             renoir = [ "renoir" "green_sardine" ];
             # rembrandt (radeon 680m and 660m) also predates ip discovery in its firmware names
             rembrandt = [ "yellow_carp" ];
+            # 780M and 760M (Phoenix, Hawk Point), RDNA 3 iGPUs
+            phoenix = [ "gc_11_0_1" "gc_11_0_4" "psp_13_0_4" "psp_13_0_11" "sdma_6_0_1" "dcn_3_1_4" "vcn_4_0_2" ];
+            # RDNA 3.5 iGPUs: 880M and 890M (Strix Point), Strix Halo, Krackan, psp_14_0_2 and 3 are RDNA 4 dGPUs
+            strix-point = [ "gc_11_5_" "psp_14_0_0" "psp_14_0_1" "psp_14_0_4" "psp_14_0_5" "sdma_6_1_" "dcn_3_5" "vcn_4_0_5" "vpe_6_1_" ];
             # navi 31 (radeon rx 7900 xt and xtx), its gc, psp, smu, sdma, dcn and vcn ip versions
             navi31 = [ "gc_11_0_0" "psp_13_0_0" "smu_13_0_0" "sdma_6_0_0" "dcn_3_2_0" "vcn_4_0_0" ];
             # navi 32 (radeon rx 7800 xt), the files the driver asked for on it
@@ -2476,7 +2521,7 @@
             prefixes = if families == "all" then [ "" ]
               else lib.unique (lib.concatMap (f: amdgpuFirmwareFamilies.${f}) families);
             tag = if families == "all" then "all" else lib.concatStringsSep "-" families;
-          in pkgs.runCommand "puredarwin-amdgpu-firmware-${tag}" { } ''
+          in pkgs.runCommand "puredarwin-amdgpu-firmware-${tag}" { meta.license = pkgs.linux-firmware.meta.license; } ''
             fw=$out/Library/Firmware/amdgpu
             mkdir -p $fw
             for p in ${lib.escapeShellArgs prefixes}; do
@@ -2502,13 +2547,14 @@
           };
           # the images built on image-wayland-minimal bring their own aux KC instead of the default one
           dropGpuDefaults = builtins.filter (p: !(builtins.elem p gpuDefaultPackages));
-          # the radeon microcode northern islands asks for (pfp, me, mc, smc, rlc and uvd), into
+          # the radeon microcode northern islands and rv730 ask for (pfp, me, mc, smc, rlc and uvd), into
           # /Library/Firmware/radeon. AMD's licence allows redistribution, LICENSE.radeon goes along.
-          radeonFirmware = pkgs.runCommand "puredarwin-radeon-firmware" { } ''
+          radeonFirmware = pkgs.runCommand "puredarwin-radeon-firmware" (linuxFirmwareLicence [ "LICENSE.radeon" ]) ''
             fw=$out/Library/Firmware/radeon
             mkdir -p $fw
             for n in BARTS_pfp BARTS_me BARTS_mc BARTS_smc TURKS_pfp TURKS_me TURKS_mc TURKS_smc \
-              CAICOS_pfp CAICOS_me CAICOS_mc CAICOS_smc BTC_rlc SUMO_uvd; do
+              CAICOS_pfp CAICOS_me CAICOS_mc CAICOS_smc BTC_rlc SUMO_uvd \
+              RV730_pfp RV730_me RV730_smc R700_rlc RV710_uvd; do
               for src in ${pkgs.linux-firmware}/lib/firmware/radeon/$n.bin*; do
                 [ -e "$src" ] || continue
                 case "$src" in
@@ -2524,7 +2570,7 @@
           '';
           # the display firmware (DMC) for gemini lake, tiger lake and rocket lake, i915 asks
           # for i915/<name> and the kext reads /Library/Firmware/i915/<name>
-          i915Firmware = pkgs.runCommand "puredarwin-i915-firmware" { } ''
+          i915Firmware = pkgs.runCommand "puredarwin-i915-firmware" { meta.license = pkgs.linux-firmware.meta.license; } ''
             fw=$out/Library/Firmware/i915
             mkdir -p $fw
             # DMC for gen9 to MTL (cfl and cml load kbl's, ehl and jsl icl's, arl mtl's), GuC and HuC for gen12 and MTL, MTL's GSC
@@ -2542,8 +2588,15 @@
             cp ${pkgs.linux-firmware.src}/LICENSES/LICENCE.i915 $fw/LICENCE.i915 2>/dev/null || \
               cp ${pkgs.linux-firmware.src}/LICENSES/LICENSE.i915 $fw/LICENSE.i915
           '';
+          # an /etc/neuswc.env, PureDarwin's own
+          pdNeuswcEnv = text: pkgs.writeTextFile {
+            name = "neuswc.env";
+            destination = "/etc/neuswc.env";
+            inherit text;
+            meta.license = [ lib.licenses.mpl20 lib.licenses.bsd2 ];
+          };
           # pd-gfxinfo: which driver owns the display, /dev/dri, and neuswc's path lines
-          gfxInfoTool = pkgs.runCommand "puredarwin-gfxinfo" { } ''
+          gfxInfoTool = pkgs.runCommand "puredarwin-gfxinfo" { meta.license = [ lib.licenses.mpl20 lib.licenses.bsd2 ]; } ''
             mkdir -p $out/usr/bin $out/etc
             cat > $out/usr/bin/pd-gfxinfo <<'EOF'
             #!/bin/sh
@@ -2559,18 +2612,25 @@
             chmod +x $out/usr/bin/pd-gfxinfo
           '';
           # neuswc composites with gles on crocus into the presenter's flip pair, argon_gfx=cpu
-          # in the boot-args picks the cpu path for comparison, argon_trace=1 logs each present
-          i915GlNeuswcEnv = pkgs.writeTextDir "etc/neuswc.env" ''
+          # in the boot-args picks the cpu path for comparison, argon_trace=1 logs each present and
+          # argon_stats=1 the frame statistics: off by default, the log is written from the compositor's
+          # main thread and a slow disk stalled the desktop
+          i915GlNeuswcEnv = pdNeuswcEnv ''
             args=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n')
             gfx=$(echo "$args" | sed -n 's/^argon_gfx=//p')
             trace=$(echo "$args" | grep -qx argon_trace=1 && echo ARGON_GFX_TRACE=1 MESA_DEBUG=1)
-            NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-i915-mesa ARGON_GFX=''${gfx:-gles} ARGON_GFX_STATS=1 $trace SWC_WAIT_HW_FB=30"
+            stats=$(echo "$args" | grep -qx argon_stats=1 && echo ARGON_GFX_STATS=1)
+            NEUSWC_ENV="DYLD_LIBRARY_PATH=/usr/lib/pd-i915-mesa ARGON_GFX=''${gfx:-gles} $stats $trace SWC_WAIT_HW_FB=30"
             # the serial console in test vms, else where pd-gfxinfo reads it
             NEUSWC_LOG=/var/log/neuswc.log
             echo "$args" | grep -q '^serial=' && NEUSWC_LOG=/dev/console
           '';
           # crocus and iris gl libraries apart in pd-i915-mesa, pdgltri runs on them once at boot
-          i915GlFiles = pkgs.runCommand "puredarwin-i915-gl-files" { } ''
+          i915GlFiles = pkgs.runCommand "puredarwin-i915-gl-files" {
+            # mesa's libraries and PureDarwin's test daemon
+            meta.license = [ lib.licenses.mit lib.licenses.mpl20 lib.licenses.bsd2 ];
+            passthru.licenceComponents = [ mesaGpuBuild ];
+          } ''
             mkdir -p $out/usr/lib/pd-i915-mesa $out/usr/sbin $out/System/Library/LaunchDaemons
             cp -P ${mesaGpuBuild}/usr/lib/lib{EGL,GLESv2,GL,gallium}*.dylib $out/usr/lib/pd-i915-mesa/
             cat > $out/usr/sbin/pd-i915-gltest <<'EOF2'
@@ -2600,7 +2660,7 @@
           # the drm kexts, PDDRMDri in the boot KC gives them one /dev/dri
           drmGpuKexts = pkgs.symlinkJoin {
             name = "puredarwin-kexts-gpu";
-            paths = [ kextsBuild drmAmdgpuBuild drmI915Build drmNouveauBuild drmRadeonBuild ];
+            paths = [ kextsBuild drmAmdgpuBuild drmI915Build drmNouveauBuild drmRadeonBuild drmVirtioBuild ];
           };
           kcGpuBuild = pkgs.callPackage ./nix/pkgs/toolchain/kc.nix {
             kernel = kernelBuild;
@@ -2608,25 +2668,42 @@
             kexts = drmGpuKexts;
             kcTools = kc-tools.packages.${system}.default;
             # radeon takes the pre-GCN parts it lists at a higher score than amdgpu's catch-all, amdgpu the rest
-            auxKexts = [ "PDDRM.kext" "PDDRMamdgpu.kext" "PDDRMi915.kext" "PDDRMnouveau.kext" "PDDRMradeon.kext" "PDFBSDiwlwifi.kext" "PDFBSDiwn.kext" "PDFBSDrtwn.kext" "PDFBSDrun.kext" "PDFBSDix.kext" "PDSerialHID.kext" ];
+            auxKexts = [ "PDDRM.kext" "PDDRMamdgpu.kext" "PDDRMi915.kext" "PDDRMnouveau.kext" "PDDRMradeon.kext" "PDDRMvirtio.kext" "PDFBSDiwlwifi.kext" "PDFBSDrtw88.kext" "PDFBSDiwn.kext" "PDFBSDrtwn.kext" "PDFBSDrun.kext" "PDFBSDix.kext" "PDSerialHID.kext"
+              # the MacroSilicon MS9133 usb display, matched only when one is plugged in
+              "PDMS9133.kext" ];
           };
           # what every desktop image carries for the drm drivers: the combined aux KC and firmware
-          gpuDefaultPackages = [ gpuAuxFiles (mkAmdgpuFirmware [ "granite-ridge" "mendocino" "navi21" "navi22" "navi23" "navi24" "navi31" "navi32" "navi33" "raven" "renoir" "rembrandt" "kaveri" "kabini" "mullins" "polaris10" "polaris11" "polaris12" "vegam" ]) i915Firmware ];
-          gpuAuxFiles = pkgs.runCommand "puredarwin-gpu-aux" { } ''
+          gpuDefaultPackages = [ gpuAuxFiles (mkAmdgpuFirmware [ "granite-ridge" "mendocino" "navi10" "navi12" "navi14" "navi21" "navi22" "navi23" "navi24" "navi31" "navi32" "navi33" "raven" "renoir" "rembrandt" "phoenix" "strix-point" "kaveri" "kabini" "mullins" "polaris10" "polaris11" "polaris12" "vegam" ]) i915Firmware ];
+          gpuAuxFiles = pkgs.runCommand "puredarwin-gpu-aux" { meta.license = with lib.licenses; [ bsd3 mpl20 bsd2 mit ]; } ''
             mkdir -p $out/Library/KernelCollections
             cp ${kcGpuBuild}/aux.kc $out/Library/KernelCollections/AuxiliaryKernelExtensions.kc
           '';
           # CPU compositing, apps still get the gpu through the system mesa
-          gpuNeuswcEnv = pkgs.writeTextDir "etc/neuswc.env" ''
+          gpuNeuswcEnv = pdNeuswcEnv ''
             NEUSWC_ENV="ARGON_GFX=cpu SWC_WAIT_HW_FB=30"
             NEUSWC_LOG=/var/log/neuswc.log
           '';
           imageGpuBuild = linuxPackages.image-wayland-minimal.override (old: {
             kc = kcGpuBuild;
-            extraPackages = dropGpuDefaults old.extraPackages ++ [ userlandBuild gpuAuxFiles
-              (mkAmdgpuFirmware [ "granite-ridge" "mendocino" "navi21" "navi22" "navi23" "navi24" "navi31" "navi32" "navi33" "raven" "renoir" "rembrandt" "kaveri" "kabini" "mullins" "polaris10" "polaris11" "polaris12" "vegam" ]) i915Firmware gfxInfoTool
-              radvFiles libdrmAmdgpuBuild vulkanLoaderNoxBuild vulkanToolsNoxBuild i915GlFiles i915GlNeuswcEnv pdgltriBuild libelfBuild nouveauFirmware
-              radeonFirmware iwlwifiFirmwareBuild ];
+            # venus on the stock libdrm and PDDRMvirtio's render node, in place of the libdrm-virtgpu one
+            extraPackages = builtins.filter (p: p != mesaVenusWaylandBuild && p != libdrmVirtgpuBuild)
+              (dropGpuDefaults old.extraPackages) ++ [ mesaVenusDrmBuild userlandBuild gpuAuxFiles
+              (mkAmdgpuFirmware [ "granite-ridge" "mendocino" "navi10" "navi12" "navi14" "navi21" "navi22" "navi23" "navi24" "navi31" "navi32" "navi33" "raven" "renoir" "rembrandt" "phoenix" "strix-point" "kaveri" "kabini" "mullins" "polaris10" "polaris11" "polaris12" "vegam" ]) i915Firmware gfxInfoTool
+              radvFiles libdrmAmdgpuBuild libvaBuild vulkanLoaderNoxBuild vulkanToolsNoxBuild i915GlFiles i915GlNeuswcEnv pdgltriBuild libelfBuild nouveauFirmware
+              radeonFirmware iwlwifiFirmwareBuild ]
+              # the built-in browser Web on WebKitGTK, with the Nox GTK stack image-wayland has and the libraries
+              # WebKit and GTK load that the stripped base system leaves out, TLS through glib-networking
+              ++ (with pd.x86_64; [ webkitgtk web gtk3Nox cairoNox cairoGobjectNox pangoNox harfbuzzNox libepoxyNox
+                atspi2CoreNox dbusNox glib pcre2 libffi gettext libsoup sqlite libpsl nghttp2 libgcrypt
+                libgpg-error libtasn1 libwebp gdkPixbuf libxml2 pixman fribidi expat gnutls nettle-shared
+                glib-networking ])
+              # sshd, and open, hdiutil and diskimagesd from appinstall, as on image-wayland: the stripped base system leaves them out
+              ++ [ pd.x86_64.openssh pd.x86_64.appinstall ]
+              # the command line and build tools image-wayland has: curl and git with their certificates, unzip, xz and bzip2 for
+              # Archive Utility, the editors, and make,
+              # cmake, meson and the autotools, so the image people download can fetch and build software
+              ++ (with pd.x86_64; [ curl openssl pd.x86_64."certificates-bundle" git bash file nano less vim
+                unzip xz bzip2 gnumake bmake ninja cmake meson pkgconf gnum4 autoconf automake bison flex python ]);
             imageFileName = "puredarwin.img";
             # one disk for every x86 firmware: BIOS through the MBR stages, 64-bit UEFI by BOOTX64.EFI and 32-bit
             # UEFI by BOOTIA32.EFI on the same ESP, each picks its own; the kernel and KC are x86_64 either way
@@ -2634,9 +2711,30 @@
             extraLoaders = (old.extraLoaders or [ ]) ++ [
               { loader = linuxPackages.xnu-loader-ia32; efiBinary = "BOOTIA32.EFI"; }
             ];
-            # every drm firmware family no longer fits the wayland-minimal root
-            rootMB = old.rootMB + 600;
-            bootArgs = "-v debug=0x210 -nogzalloc_mode keepsyms=1 gopconsole=1 -noprogress csr-active-config=0x23 dtrace_kernel_symbol_mode=1 fbsdkpi_debug=1 pdnouveau=1";
+            # every drm firmware family and the command line and build tools no longer fit the wayland-minimal root
+            rootMB = old.rootMB + 1400;
+            bootArgs = "-v debug=0x210 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 -noprogress csr-active-config=0x23 dtrace_kernel_symbol_mode=1 fbsdkpi_debug=1 pdnouveau=1";
+          });
+          # the gpu image with the kernel and a shell on the serial port, for the virtio-gpu drm checks
+          # with venus on the stock libdrm beside the shim one, picked by VK_ICD_FILENAMES, and vdrmsmoke
+          vdrmTestFiles = pkgs.runCommand "puredarwin-vdrm-test-files" { } ''
+            mkdir -p $out/usr/local/lib/vdrm $out/usr/local/share/vdrm $out/usr/local/bin
+            cp ${mesaVenusDrmBuild}/usr/lib/libvulkan_virtio.dylib $out/usr/local/lib/vdrm/
+            cp ${pd.x86_64.vdrmsmoke}/usr/local/bin/* $out/usr/local/bin/
+            cp ${pd.x86_64.neuswcDrm}/bin/neuswc $out/usr/local/bin/neuswc-drm
+            # Argon's session with neuswc on card0 in place of the IOFramebuffer one
+            cat > $out/usr/local/bin/argon-drm-session <<'EOF'
+            #!/bin/sh
+            sed 's#/bin/neuswc #/usr/local/bin/neuswc-drm #' /usr/libexec/argon-session > /tmp/argon-drm-session
+            exec sh /tmp/argon-drm-session "$@"
+            EOF
+            chmod 755 $out/usr/local/bin/argon-drm-session
+            cat > $out/usr/local/share/vdrm/virtio_icd.json <<'EOF'
+            {"file_format_version": "1.0.1", "ICD": {"library_path": "/usr/local/lib/vdrm/libvulkan_virtio.dylib", "api_version": "1.4.335"}}
+            EOF
+          '';
+          imageVirtioDrmBuild = imageGpuBuild.override (old: {
+            extraPackages = old.extraPackages ++ [ vdrmTestFiles ];
           });
           # Fedora's Microsoft-signed shim and the step that turns an image into its Secure Boot twin
           shimBuild = pd.x86_64.shim;
@@ -2645,9 +2743,14 @@
             inherit image;
             key = builtins.path { path = pd-sb-key; name = "pd-sb-key"; };
           };
+          # the public half of the release MOK key, the private half is on the release hardware key
+          mkSecureBootImageUnsigned = image: pkgs.callPackage ./nix/lib/secureboot.nix { shim = shimBuild; shimIa32 = shimIa32Build; } {
+            inherit image;
+            cert = ./nix/secureboot/PUREDARWIN.cer;
+          };
           # iwlwifi asks for bare names, the kext also looks in /Library/Firmware/iwlwifi.
           # the newest three api versions of each family the matched cards use, plus pnvm
-          iwlwifiFirmwareBuild = pkgs.runCommand "puredarwin-iwlwifi-firmware" { } ''
+          iwlwifiFirmwareBuild = pkgs.runCommand "puredarwin-iwlwifi-firmware" (linuxFirmwareLicence [ "LICENCE.iwlwifi_firmware" ]) ''
             fw=$out/Library/Firmware/iwlwifi
             mkdir -p $fw
             src=${pkgs.linux-firmware}/lib/firmware
@@ -2666,10 +2769,12 @@
             cp ${pkgs.linux-firmware.src}/LICENSES/LICENCE.iwlwifi_firmware $fw/LICENCE.iwlwifi_firmware
           '';
           # radv on /dev/dri and its icd, the same files the system mesa carries
-          radvFiles = pkgs.runCommand "puredarwin-radv-files" { } ''
+          radvFiles = pkgs.runCommand "puredarwin-radv-files" { passthru.licenceComponents = [ mesaGpuBuild ]; } ''
             mkdir -p $out/usr/lib $out/usr/share/vulkan/icd.d
             cp ${mesaGpuBuild}/usr/lib/libvulkan_radeon.dylib $out/usr/lib/
             cp ${mesaGpuBuild}/usr/share/vulkan/icd.d/radeon_icd.x86_64.json $out/usr/share/vulkan/icd.d/
+            cp ${mesaGpuBuild}/usr/lib/libvulkan_intel.dylib $out/usr/lib/
+            cp ${mesaGpuBuild}/usr/share/vulkan/icd.d/intel_icd.x86_64.json $out/usr/share/vulkan/icd.d/
           '';
           pdnvprobeBuild = pd.x86_64.pdnvprobe;
           # NVIDIA's 580 driver on PDNVLoader: the unmodified package, the Linux programs elftrans runs it with,
@@ -2685,16 +2790,18 @@
             auxKexts = old.auxKexts ++ [ "PDDRMnvidia.kext" "PDNVUVM.kext" ];
           });
           # the aux KC is linked against its boot KC, the kernel refuses image-gpu's on this one
-          nvidiaAuxFiles = pkgs.runCommand "puredarwin-nvidia-aux" { } ''
+          nvidiaAuxFiles = pkgs.runCommand "puredarwin-nvidia-aux" { meta.license = gpuAuxFiles.meta.license; } ''
             mkdir -p $out/Library/KernelCollections
             cp ${kcNvidiaBuild}/aux.kc $out/Library/KernelCollections/AuxiliaryKernelExtensions.kc
           '';
           imageNvidiaBuild = imageGpuBuild.override (old: {
             kc = kcNvidiaBuild;
             extraPackages = builtins.filter (p: p != gpuAuxFiles) old.extraPackages
-              ++ [ nvidiaAuxFiles elftransBuild nvidia580 nvidiaLinuxRoot pdnvprobeBuild ];
+              ++ [ nvidiaAuxFiles elftransBuild nvidia580 nvidiaLinuxRoot pdnvprobeBuild ]
+              # pd-selftest and the Python it runs on, which the wayland-minimal base leaves out
+              ++ [ pd.x86_64.python pd.x86_64."pd-selftest" ];
             imageFileName = "puredarwin-nvidia.img";
-            rootMB = old.rootMB + 600;
+            rootMB = old.rootMB + 800;
             bootArgs = "-v debug=0x210 -nogzalloc_mode keepsyms=1 serial=3 gopconsole=1 -noprogress csr-active-config=0x23 dtrace_kernel_symbol_mode=1 fbsdkpi_debug=1";
           });
           # The installer media with the same NVIDIA 580 + UVM kernel collection as image-nvidia.
@@ -2709,29 +2816,43 @@
           });
           pdgltriBuild = pd.x86_64.pdgltri;
           # neuswc composites with GL on radeonsi (gles) or with pixman (cpu)
-          neuswcEnv = gfx: pkgs.writeTextDir "etc/neuswc.env" ''
+          neuswcEnv = gfx: pdNeuswcEnv ''
             NEUSWC_ENV="ARGON_GFX=${gfx} SWC_WAIT_HW_FB=30"
             NEUSWC_LOG=/dev/console
           '';
         in rec {
           # everything the flake builds, sorted into the outputs by nix/outputs.nix
-          all = {
+          all = allBase
+            # the msm8916 uz801 stick: boot images, its open firmware chain and the lk2nd runner
+            // lib.optionalAttrs (!isDarwin) (import ./nix/msm8916-uz801.nix {
+              inherit pkgs lib system xnu-loader;
+              p = allBase;
+              configdPackages = imageExtraPackagesArm64Configd;
+            });
+          allBase = {
             iovirtiogpu-kext = kextBuilds.IOVirtIOGPU;
+            # the MacroSilicon MS9133 usb display, in the desktop images' aux KC only
+            kexts-ms9133 = kextBuilds.PDMS9133;
             apple-sdk = appleSdk;
+            apple-sdk-xcode = appleSdkXcode;
             cg-screen-demo = cgScreenDemoBuild;
             pdres = pdresBuild;
             drm-kmod-src = drmKmodSrc;
             drm-amdgpu = drmAmdgpuBuild;
             drm-msm-arm64 = drmMsmArm64Build;
+            drm-panfrost-arm64 = drmPanfrostArm64Build;
             drm-nouveau-arm64 = drmNouveauArm64Build;
             nouveau-firmware-gm20b = nouveauFirmwareGm20b;
             dtb-tegra210-p2371-2180 = dtbTegra210P2371_2180;
+            dtb-sc8280xp-x13s = dtbSc8280xpX13s;
             libdrm-amdgpu = libdrmAmdgpuBuild;
             libelf = libelfBuild;
             mesa-amdgpu = mesaAmdgpuBuild;
             mesa-gpu = mesaGpuBuild;
             drm-kmod-radeon-src = drmKmodRadeonSrc;
             drm-radeon = drmRadeonBuild;
+            drm-virtio = drmVirtioBuild;
+            mesa-venus-drm = mesaVenusDrmBuild;
             radeon-firmware = radeonFirmware;
             drm-kmod-i915-src = drmKmodI915Src;
             drm-i915 = drmI915Build;
@@ -2746,12 +2867,19 @@
             nvidia-580 = nvidia580;
             pdnvvk = pdnvvkBuild;
             kc-nvidia = kcNvidiaBuild;
-            amdgpu-firmware-default = mkAmdgpuFirmware [ "granite-ridge" "mendocino" "navi21" "navi22" "navi23" "navi24" "renoir" "rembrandt" ];
+            amdgpu-firmware-default = mkAmdgpuFirmware [ "granite-ridge" "mendocino" "navi10" "navi12" "navi14" "navi21" "navi22" "navi23" "navi24" "renoir" "rembrandt" ];
             amdgpu-firmware-all = mkAmdgpuFirmware "all";
           } // commonPackages // arm64Packages // probePackages // removeAttrs linuxPackages (lib.attrValues testImageNames) // {
             # the one x86 image: every gpu and wifi driver, BIOS, 64-bit and 32-bit UEFI on the same disk
             image = imageGpuBuild;
             image-sb = mkSecureBootImage imageGpuBuild;
+          } // lib.optionalAttrs (builtins.pathExists ./nix/secureboot/PUREDARWIN.cer) {
+            # the release Secure Boot image with its loaders unsigned, for tag-release.sh sign-sb and the hardware key
+            image-sb-unsigned = mkSecureBootImageUnsigned imageGpuBuild;
+          } // {
+            image-virtio-drm = imageVirtioDrmBuild;
+            # the same plus the Onyx2D GLES test programs (o2test, calayer-golden) under /usr/local/libexec/o2tests, for benchmarks in a VM
+            image-virtio-drm-o2tests = imageVirtioDrmBuild.override (old: { extraPackages = old.extraPackages ++ [ pd.x86_64.o2gles-tests ]; });
             # the same with NVIDIA's 580 driver for Maxwell to Volta
             image-nvidia = imageNvidiaBuild;
             # the installer and rescue drive with NVIDIA 580 and UVM
@@ -2775,6 +2903,11 @@
               type = "app";
               program = "${arm64Packages.metal-window}/bin/metal-window";
             };
+            # the riscv64 qemu virt image on the serial console: nix run .#riscv64-virt
+            riscv64-virt = {
+              type = "app";
+              program = "${probePackages.riscv64-virt-runner}/bin/puredarwin-riscv64-virt";
+            };
           });
           devShells = {
             kernel = devShell;
@@ -2788,7 +2921,8 @@
       devShells = forAllSystems (system: (mkSystem system).devShells);
 
       # what Hydra builds (hydra.lab004.dev, also the binary cache): the release images, named as nix/release.nix
-      # says, and the checks that need no hardware. nix build .#hydraJobs.release.wayland
+      # says, their sources and the sources tarball, the release-gate aggregate over both, and the checks
+      # that need no hardware. nix build .#hydraJobs.release.wayland
       hydraJobs =
         let
           system = "x86_64-linux";
@@ -2805,14 +2939,33 @@
             arm64-virt-minimal = { image = "image-arm64-virt-minimal"; arch = "arm64"; };
             arm64-virt-wayland = { image = "image-arm64-virt-wayland"; arch = "arm64"; };
             arm64-virt-wayland-argon = { image = "image-arm64-virt-wayland-argon"; arch = "arm64"; };
+            # the ThinkPad X13s, the arm64 laptop
+            arm64-x13s = { image = "image-arm64-sc8280xp"; arch = "arm64"; };
           };
-        in
-        {
-          release = builtins.mapAttrs (target: r: rel.mkRelease {
+          releaseFiles = builtins.mapAttrs (target: r: rel.mkRelease {
             inherit target;
             inherit (r) arch;
             image = out.packages.${r.image};
           }) releases;
+          # all release images' GPL and LGPL sources as the one puredarwin-<version>-sources.tar.zst
+          sourcesTarball = rel.mkSourcesTarball (map (r: out.packages.${r.image}) (builtins.attrValues releases));
+        in
+        {
+          release = releaseFiles;
+          # the source of every GPL and LGPL component of each release image
+          sources = builtins.mapAttrs (target: r: out.packages.${r.image}.sources) releases;
+          sources-tarball = sourcesTarball;
+          # the Secure Boot release image with unsigned loaders, signed after the build with the release hardware
+          # key (tools/release/tag-release.sh sign-sb). Present once nix/secureboot/PUREDARWIN.cer is committed
+        } // lib.optionalAttrs (out.packages ? image-sb-unsigned) {
+          sb-unsigned = out.packages.image-sb-unsigned;
+        } // {
+          # green only when every release image and the sources tarball build, a release waits for it
+          release-gate = pkgs.releaseTools.aggregate {
+            name = "puredarwin-release";
+            constituents = builtins.attrValues releaseFiles ++ [ sourcesTarball ];
+            meta.description = "The release images and their sources tarball";
+          };
           checks = {
             inherit (out.legacyPackages.pd.wasm32) web-check web-check-gl wgsl-check;
           };

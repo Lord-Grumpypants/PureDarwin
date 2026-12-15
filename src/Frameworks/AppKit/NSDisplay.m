@@ -32,6 +32,7 @@ SOFTWARE. */
 #import <Onyx2D/O2Font.h>
 #import <AppKit/O2Font_FT.h>
 #import <fontconfig.h>
+#import <CoreText/CoreText.h>
 #import <WindowServer/rpc.h>
 
 #define MENU_BAR_HEIGHT 24  // exclude from visibleFrame height
@@ -54,6 +55,10 @@ static NSRect visibleFrameForFrame(NSRect frame) {
 -(int)_drainPipe; // AppKit/NSApplication.m
 -(void)_propertiesFromMode:(CGDisplayModeRef)mode colorSpace:(CGColorSpaceRef)cs displayID:(CGDirectDisplayID)displayID; // AppKit/NSScreen.m
 -(NSSelectInputSource *)inputSource; // AppKit/NSApplication.m
+@end
+
+@interface NSDisplay (PDScreens)
+-(void)_updateScreens;
 @end
 
 @interface NSScreen (NSDisplayModeChange)
@@ -87,57 +92,82 @@ static void displayReconfigured(CGDirectDisplayID display, CGDisplayChangeSummar
    return NSThreadSharedInstance(@"NSDisplay");
 }
 
+// a display's rectangle in AppKit's coordinates: CoreGraphics counts down from the top of the main display,
+// AppKit up from its bottom
+static NSRect frameForDisplay(CGDirectDisplayID display) {
+    CGRect bounds = CGDisplayBounds(display);
+    CGRect main = CGDisplayBounds(CGMainDisplayID());
+
+    return NSMakeRect(bounds.origin.x, NSMaxY(main) - bounds.origin.y - bounds.size.height,
+                      bounds.size.width, bounds.size.height);
+}
+
 -init {
     _eventQueue=[NSMutableArray new];
     pthread_mutex_init(&_eventQueueLock,NULL);
     _screens = [NSMutableArray new];
 
-    CGDirectDisplayID cgDisplays[8];
-    uint32_t count = 0;
-    CGDirectDisplayID mainDisplay = CGMainDisplayID();
-    CGGetActiveDisplayList(8, &cgDisplays, &count);
-
-    // make the main display first in our screen list
-    // the main display is the one that has an origin of 0,0
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainDisplay);
-    CGColorSpaceRef cs = CGDisplayCopyColorSpace(mainDisplay);
+    // the main display is first in our screen list, it is the one with an origin of 0,0
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
     if (mode == NULL) {
         return nil;
     }
-    NSRect frame = NSMakeRect(0, 0, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode));
-    NSRect visFrame = visibleFrameForFrame(frame);
-    NSScreen *screen = [[[NSScreen alloc] initWithFrame:frame visibleFrame:visFrame] retain];
-    [screen _propertiesFromMode:mode colorSpace:cs displayID:mainDisplay];
     CGDisplayModeRelease(mode);
-    [_screens addObject:screen];
+    [self _updateScreens];
 
-    // now add any other displays as additional screens
-    for(int i = 0; i < count; ++i) {
-        if(cgDisplays[i] == mainDisplay)
-            continue;
-        mode = CGDisplayCopyDisplayMode(cgDisplays[i]);
-        cs = CGDisplayCopyColorSpace(mainDisplay);
-        if (mode == NULL)
-            continue;
-        frame = NSMakeRect(0, 0, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode));
-        NSScreen *screen = [[[NSScreen alloc] initWithFrame:frame visibleFrame:frame] retain];
-        [screen _propertiesFromMode:mode colorSpace:cs displayID:cgDisplays[i]];
-        CGDisplayModeRelease(mode);
-        [_screens addObject:screen];
-    }
-    
     _depth = 32;
     CGDisplayRegisterReconfigurationCallback(displayReconfigured, self);
     return self;
 }
 
--(void)_screenParametersChanged {
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
-    NSRect frame = NSMakeRect(0, 0, CGDisplayModeGetWidth(mode), CGDisplayModeGetHeight(mode));
-    NSRect visFrame = visibleFrameForFrame(frame);
+// one screen per display CoreGraphics lists, the main one first. A display that stays keeps its NSScreen,
+// moved or resized in place, so references apps hold stay valid; one that went is dropped
+-(void)_updateScreens {
+    CGDirectDisplayID cgDisplays[16];
+    uint32_t count = 0;
+    CGDirectDisplayID mainDisplay = CGMainDisplayID();
+    NSMutableArray *screens = [NSMutableArray array];
 
-    CGDisplayModeRelease(mode);
-    [[_screens objectAtIndex:0] _setFrame:frame visibleFrame:visFrame];
+    CGGetActiveDisplayList(16, cgDisplays, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        CGDirectDisplayID display = cgDisplays[i];
+        NSRect frame = frameForDisplay(display);
+        NSRect visFrame = display == mainDisplay ? visibleFrameForFrame(frame) : frame;
+        NSScreen *screen = nil;
+
+        if (NSWidth(frame) <= 0 || NSHeight(frame) <= 0)
+            continue;
+        for (NSScreen *old in _screens) {
+            if ([[[old deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue] == display) {
+                screen = old;
+                break;
+            }
+        }
+        if (screen != nil) {
+            [screen _setFrame:frame visibleFrame:visFrame];
+        } else {
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+            CGColorSpaceRef cs = CGDisplayCopyColorSpace(display);
+
+            if (mode == NULL) {
+                CGColorSpaceRelease(cs);
+                continue;
+            }
+            screen = [[[NSScreen alloc] initWithFrame:frame visibleFrame:visFrame] autorelease];
+            [screen _propertiesFromMode:mode colorSpace:cs displayID:display];
+            CGDisplayModeRelease(mode);
+            CGColorSpaceRelease(cs);
+        }
+        if (display == mainDisplay)
+            [screens insertObject:screen atIndex:0];
+        else
+            [screens addObject:screen];
+    }
+    [_screens setArray:screens];
+}
+
+-(void)_screenParametersChanged {
+    [self _updateScreens];
     [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidChangeScreenParametersNotification object:NSApp];
 }
 
@@ -232,22 +262,34 @@ static void displayReconfigured(CGDirectDisplayID display, CGDisplayChangeSummar
 -(NSEvent *)nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)untilDate inMode:(NSString *)mode dequeue:(BOOL)dequeue {
     NSEvent *result=nil;
 
+    // only a queued event the caller wants ends the wait early
     pthread_mutex_lock(&_eventQueueLock);
-    if([_eventQueue count])
-        untilDate=[NSDate date];
+    for(NSEvent *queued in _eventQueue)
+        if(NSEventMaskFromType([queued type])&mask){
+            untilDate=[NSDate date];
+            break;
+        }
     pthread_mutex_unlock(&_eventQueueLock);
    
-    [[NSRunLoop currentRunLoop] addInputSource:[NSApp inputSource] forMode:mode];
+    NSSelectInputSource *source=[NSApp inputSource];
+
+    if((source==nil || mode==nil) && getenv("PD_EVENT_TRACE"))
+     fprintf(stderr,"PD-NOINPUTSOURCE NSApp %p class %s source %p mode %p\n",NSApp,NSApp?object_getClassName(NSApp):"nil",source,mode);
+    if(source!=nil)
+     [[NSRunLoop currentRunLoop] addInputSource:source forMode:mode];
     [[NSRunLoop currentRunLoop] runMode:mode beforeDate:untilDate];
     [NSApp _drainPipe]; // if there are events, read one at a time
-    [[NSRunLoop currentRunLoop] removeInputSource:[NSApp inputSource] forMode:mode];
+    if(source!=nil)
+     [[NSRunLoop currentRunLoop] removeInputSource:source forMode:mode];
 
     pthread_mutex_lock(&_eventQueueLock);
-    while(result==nil && [_eventQueue count]>0) {
-        NSEvent *check=[_eventQueue objectAtIndex:0];
+    // events outside the mask stay queued for a later call, as on macOS
+    NSUInteger index=0;
+    while(result==nil && index<[_eventQueue count]) {
+        NSEvent *check=[_eventQueue objectAtIndex:index];
 
     if(!(NSEventMaskFromType([check type])&mask))
-         [_eventQueue removeObjectAtIndex:0];
+         index++;
     else {
          result=[[check retain] autorelease];
 
@@ -260,7 +302,7 @@ static void displayReconfigured(CGDirectDisplayID display, CGDisplayChangeSummar
          }
 
         if(dequeue)
-            [_eventQueue removeObjectAtIndex:0];
+            [_eventQueue removeObjectAtIndex:index];
        }
    }
     pthread_mutex_unlock(&_eventQueueLock);
@@ -358,87 +400,103 @@ static NSUInteger lastModifierFlags;
 -(void)beep {
 }
 
+// the installed families and faces are CoreText's, the names it answers for other families are not listed
 -(NSSet *)allFontFamilyNames {
-   int i;
-   FcPattern *pat=FcPatternCreate();
-   FcObjectSet *props=FcObjectSetBuild(FC_FAMILY, NULL);
-   
-   FcFontSet *set = FcFontList (O2FontSharedFontConfig(), pat, props);
-   NSMutableSet* ret=[NSMutableSet set];
-   
-   for(i = 0; i < set->nfont; i++)
-   {
-      FcChar8 *family;
-      if (FcPatternGetString (set->fonts[i], FC_FAMILY, 0, &family) == FcResultMatch) {
-         [ret addObject:[NSString stringWithUTF8String:(char*)family]];
-      }
-   }
-   
-   FcPatternDestroy(pat);
-   FcObjectSetDestroy(props);
-   FcFontSetDestroy(set);
-   return ret;
+   CFArrayRef families=CTFontManagerCopyAvailableFontFamilyNames();
+   NSSet *result=[NSSet setWithArray:(NSArray *)families];
+
+   if(families!=NULL)
+    CFRelease(families);
+   return result;
 }
 
 -(NSArray *)fontTypefacesForFamilyName:(NSString *)familyName {
-   int i;
-   FcPattern *pat=FcPatternCreate();
-   FcPatternAddString(pat, FC_FAMILY, (unsigned char*)[familyName UTF8String]);
-   FcObjectSet *props=FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_POSTSCRIPT_NAME,
-                                      FC_SLANT, FC_WIDTH, FC_WEIGHT, NULL);
+   NSMutableArray *ret=[NSMutableArray array];
+   CTFontCollectionRef collection=CTFontCollectionCreateFromAvailableFonts(NULL);
+   CFArrayRef descriptors=collection!=NULL?CTFontCollectionCreateMatchingFontDescriptors(collection):NULL;
+   CFIndex i,count=descriptors!=NULL?CFArrayGetCount(descriptors):0;
 
-   FcFontSet *set = FcFontList (O2FontSharedFontConfig(), pat, props);
-   NSMutableArray* ret=[NSMutableArray array];
-   
-   for(i = 0; i < set->nfont; i++)
-   {
-      FcChar8 *typeface;
-      FcPattern *p=set->fonts[i];
-      if (FcPatternGetString (p, FC_STYLE, 0, &typeface) == FcResultMatch) {
-         NSString* traitName=[NSString stringWithUTF8String:(char*)typeface];
-         FcChar8 *postscriptName=NULL;
-         NSString *name=nil;
-         if (FcPatternGetString(p, FC_POSTSCRIPT_NAME, 0, &postscriptName) == FcResultMatch)
-            name=[NSString stringWithUTF8String:(char *)postscriptName];
-         
-         NSFontTraitMask traits=0;
-         int slant=FC_SLANT_ROMAN;
-         int width=FC_WIDTH_NORMAL;
-         int weight=FC_WEIGHT_REGULAR;
-         
-         FcPatternGetInteger(p, FC_SLANT, 0, &slant);
-         FcPatternGetInteger(p, FC_WIDTH, 0, &width);
-         FcPatternGetInteger(p, FC_WEIGHT, 0, &weight);
+   for(i=0;i<count;i++){
+    CTFontDescriptorRef descriptor=(CTFontDescriptorRef)CFArrayGetValueAtIndex(descriptors,i);
+    NSString *family=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontFamilyNameAttribute) autorelease];
+    NSString *name=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontNameAttribute) autorelease];
+    NSString *traitName=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontStyleNameAttribute) autorelease];
+    NSDictionary *traitsDictionary=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontTraitsAttribute) autorelease];
 
-         switch(slant) {
-            case FC_SLANT_OBLIQUE:
-            case FC_SLANT_ITALIC:
-               traits|=NSItalicFontMask;
-               break;
-         }
-         
-         if(weight>FC_WEIGHT_SEMIBOLD)
-            traits|=NSBoldFontMask;
+    if([family isEqualToString:familyName]){
+     uint32_t symbolic=(uint32_t)[[traitsDictionary objectForKey:(id)kCTFontSymbolicTrait] unsignedIntValue];
+     NSFontTraitMask traits=0;
+     NSFontTypeface *face;
 
-         if(width<=FC_WIDTH_SEMICONDENSED)
-            traits|=NSNarrowFontMask;
-         else if(width>=FC_WIDTH_SEMIEXPANDED)
-            traits|=NSExpandedFontMask;
-
-        // FIXME: we should set FixedPitch (monospace) and other attrs too (see NSFontManager.h)
-         
-         if (name == nil)
-            name = [NSString stringWithFormat:@"%@-%@", familyName, traitName];
-         NSFontTypeface *face=[[NSFontTypeface alloc] initWithName:name traitName:traitName traits:traits];
-         [ret addObject:face];
-         [face release];
-      }
+     if(symbolic&kCTFontTraitItalic)
+      traits|=NSItalicFontMask;
+     if(symbolic&kCTFontTraitBold)
+      traits|=NSBoldFontMask;
+     if(symbolic&kCTFontTraitCondensed)
+      traits|=NSNarrowFontMask;
+     if(symbolic&kCTFontTraitExpanded)
+      traits|=NSExpandedFontMask;
+     if(symbolic&kCTFontTraitMonoSpace)
+      traits|=NSFixedPitchFontMask;
+     if(traitName==nil)
+      traitName=@"Regular";
+     if(name==nil)
+      name=[NSString stringWithFormat:@"%@-%@",familyName,traitName];
+     face=[[NSFontTypeface alloc] initWithName:name traitName:traitName traits:traits];
+     [ret addObject:face];
+     [face release];
+    }
    }
-   
-   FcPatternDestroy(pat);
-   FcObjectSetDestroy(props);
-   FcFontSetDestroy(set);
+   if(descriptors!=NULL)
+    CFRelease(descriptors);
+   if(collection!=NULL)
+    CFRelease(collection);
+   if([ret count]==0)
+    [self _addStandInTypefacesForFamilyName:familyName to:ret];
    return ret;
+}
+
+// the names applications ask for, Helvetica and the like, are answered by a stand-in family and are not
+// listed, so their faces come from a lookup by family name
+-(void)_addStandInTypefacesForFamilyName:(NSString *)familyName to:(NSMutableArray *)ret {
+   CFStringRef keys[1]={kCTFontFamilyNameAttribute};
+   CFTypeRef values[1]={familyName};
+   CFDictionaryRef attributes=CFDictionaryCreate(NULL,(const void **)keys,(const void **)values,1,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
+   CTFontDescriptorRef query=CTFontDescriptorCreateWithAttributes(attributes);
+   CFArrayRef descriptors=CTFontDescriptorCreateMatchingFontDescriptors(query,NULL);
+   CFIndex i,count=descriptors!=NULL?CFArrayGetCount(descriptors):0;
+
+   for(i=0;i<count;i++){
+    CTFontDescriptorRef descriptor=(CTFontDescriptorRef)CFArrayGetValueAtIndex(descriptors,i);
+    NSString *family=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontFamilyNameAttribute) autorelease];
+    NSString *name=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontNameAttribute) autorelease];
+    NSString *traitName=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontStyleNameAttribute) autorelease];
+    NSDictionary *traitsDictionary=[(id)CTFontDescriptorCopyAttribute(descriptor,kCTFontTraitsAttribute) autorelease];
+
+    if(name!=nil && [family isEqualToString:familyName]){
+     uint32_t symbolic=(uint32_t)[[traitsDictionary objectForKey:(id)kCTFontSymbolicTrait] unsignedIntValue];
+     NSFontTraitMask traits=0;
+     NSFontTypeface *face;
+
+     if(symbolic&kCTFontTraitItalic)
+      traits|=NSItalicFontMask;
+     if(symbolic&kCTFontTraitBold)
+      traits|=NSBoldFontMask;
+     if(symbolic&kCTFontTraitCondensed)
+      traits|=NSNarrowFontMask;
+     if(symbolic&kCTFontTraitExpanded)
+      traits|=NSExpandedFontMask;
+     if(symbolic&kCTFontTraitMonoSpace)
+      traits|=NSFixedPitchFontMask;
+     face=[[NSFontTypeface alloc] initWithName:name traitName:(traitName!=nil?traitName:@"Regular") traits:traits];
+     [ret addObject:face];
+     [face release];
+    }
+   }
+   if(descriptors!=NULL)
+    CFRelease(descriptors);
+   CFRelease(query);
+   CFRelease(attributes);
 }
 
 -(CGFloat)scrollerWidth {
@@ -451,11 +509,11 @@ static NSUInteger lastModifierFlags;
 
 
 // there is no print system, so both panels answer as if cancelled
--(int)runModalPageLayoutWithPrintInfo:(NSPrintInfo *)printInfo {
+-(NSModalResponse)runModalPageLayoutWithPrintInfo:(NSPrintInfo *)printInfo {
    return NSCancelButton;
 }
 
--(int)runModalPrintPanelWithPrintInfoDictionary:(NSMutableDictionary *)attributes {
+-(NSModalResponse)runModalPrintPanelWithPrintInfoDictionary:(NSMutableDictionary *)attributes {
    return NSCancelButton;
 }
 

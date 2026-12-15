@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026, PureDarwin Project.
+ * Copyright (c) 2026 The PureDarwin Project.
  *
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -138,6 +138,20 @@ NSArray<NSString *> *NSSearchPathForDirectoriesInDomains(
 
 @implementation NSString (NSPathUtilities)
 
+// the inverse of pathComponents: a leading "/" element makes it absolute, empty elements are dropped
++ (NSString *)pathWithComponents:(NSArray<NSString *> *)components {
+    NSMutableString *path = [NSMutableString string];
+
+    for (NSString *component in components) {
+        if ([component length] == 0)
+            continue;
+        if ([path length] > 0 && ![path hasSuffix:@"/"])
+            [path appendString:@"/"];
+        [path appendString:component];
+    }
+    return path;
+}
+
 - (NSString *)lastPathComponent {
     NSArray<NSString *> *components = [self pathComponents];
     NSUInteger count = [components count];
@@ -240,7 +254,8 @@ NSArray<NSString *> *NSSearchPathForDirectoriesInDomains(
 }
 
 - (BOOL)isAbsolutePath {
-    return CFStringHasPrefix((CFStringRef)self, CFSTR("/")) ? YES : NO;
+    // like Apple, a path that starts with a tilde counts as absolute
+    return (CFStringHasPrefix((CFStringRef)self, CFSTR("/")) || CFStringHasPrefix((CFStringRef)self, CFSTR("~"))) ? YES : NO;
 }
 
 
@@ -301,7 +316,11 @@ NSArray<NSString *> *NSSearchPathForDirectoriesInDomains(
         [result appendString:part];
     }
     if ([result length] == 0) {
-        return absolute ? @"/" : @"";
+        if (absolute)
+            return @"/";
+        // A relative path that normalizes to the working directory is
+        // still a usable path. Preserve an originally empty input.
+        return [expanded length] > 0 ? @"." : expanded;
     }
     return result;
 }

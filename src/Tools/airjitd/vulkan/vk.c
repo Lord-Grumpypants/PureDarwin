@@ -85,6 +85,7 @@ static PFN_vkCmdSetScissor cmd_set_scissor;
 struct pd_vk_stats pd_vk_last;
 
 static int state;  // 0 not tried, 1 ready, -1 unavailable
+static int software_device;
 static char reason[256];
 static jmp_buf job_fail;
 
@@ -141,6 +142,20 @@ static uint32_t bound_vpc[A2S_MAX_PC], bound_fpc[A2S_MAX_PC];
 static unsigned bound_vpc_bytes, bound_fpc_bytes;
 static int bound_viewport_valid, bound_scissor_valid, bound_vpc_valid, bound_fpc_valid;
 static int draw_binding_cache_valid;
+
+static void draw_binding_cache_reset(void) {
+  draw_binding_cache_valid = 0;
+  bound_graphics_pipeline = VK_NULL_HANDLE;
+  memset(bound_vertex, 0, sizeof(bound_vertex));
+  memset(bound_vertex_offset, 0, sizeof(bound_vertex_offset));
+  bound_index = VK_NULL_HANDLE;
+  bound_index_offset = 0;
+  bound_index_type = 0;
+  bound_viewport_valid = 0;
+  bound_scissor_valid = 0;
+  bound_vpc_valid = 0;
+  bound_fpc_valid = 0;
+}
 // a render pass is open in the batch: a job that declines must close it
 static int in_pass;
 // a readback runs on its own command buffer and waits, outside the batch
@@ -290,6 +305,10 @@ int pd_vk_available(void) {
   return probe();
 }
 
+int pd_vk_hardware(void) {
+  return probe() && !software_device;
+}
+
 // the libdrm shim of PDPowerVR maps the buffers made while this is on cacheable, cleaned by the kext around submits
 // and waits, since the driver's only memory type is write-combined, which the CPU reads back at tens of MB/s
 static void (*drm_cpu_cached)(int);
@@ -417,7 +436,7 @@ static void find_drm_hint(void) {
 #endif
 }
 
-// prefers physical GPUs and uses CPU or layered devices only when forced
+// prefers physical GPUs, then Mesa's lavapipe, and uses other CPU or layered devices only when forced
 static int device_rank(VkPhysicalDevice p) {
   VkPhysicalDeviceDriverProperties drv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
   VkPhysicalDeviceProperties2 pp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -437,7 +456,7 @@ static int device_rank(VkPhysicalDevice p) {
   case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
     return 3;
   case VK_PHYSICAL_DEVICE_TYPE_CPU:
-    return forced ? 2 : 0;
+    return forced || drv.driverID == VK_DRIVER_ID_MESA_LLVMPIPE ? 2 : 0;
   default:
     return forced ? 1 : 0;
   }
@@ -459,7 +478,7 @@ static int pick_device(VkPhysicalDevice *out) {
       best = r, *out = all[i];
   }
   if (!best) {
-    snprintf(reason, sizeof(reason), "no Vulkan GPU (only CPU or layered devices, AIRJITD_BACKEND=vk uses them)");
+    snprintf(reason, sizeof(reason), "no Vulkan GPU or lavapipe (other CPU or layered devices, AIRJITD_BACKEND=vk uses them)");
     return -1;
   }
   return 0;
@@ -645,6 +664,64 @@ static void time_device_calls(void) {
   real_vkFreeMemory = vkFreeMemory, vkFreeMemory = timed_vkFreeMemory;
 }
 
+#ifdef __APPLE__
+static int find_driver_manifest(char *path, size_t size, const char *name) {
+  static const char *const directories[] = { "/usr/lib/vulkan/icd.d/", "/usr/share/vulkan/icd.d/" };
+
+  for (unsigned i = 0; i < sizeof directories / sizeof directories[0]; i++) {
+    int length = snprintf(path, size, "%s%s", directories[i], name);
+
+    if (length >= 0 && (size_t)length < size && access(path, R_OK) == 0)
+      return 1;
+  }
+  return 0;
+}
+#endif
+
+// When the process names no Vulkan drivers, prefer host DRM drivers in compatibility environments.
+// In a PureDarwin VM prefer Venus, whose frames take Mesa's software window system path.
+// Try lavapipe last in both cases.
+static void choose_drivers(void) {
+#ifdef __APPLE__
+#if defined(__aarch64__)
+  // asahi on Apple silicon, turnip on Qualcomm (the X13s's A690)
+  static const char *const hardware[] = { "asahi_icd.arm64.json", "freedreno_icd.arm64.json" };
+  static const char software[] = "lvp_icd.arm64.json";
+#else
+  static const char *const hardware[] = { "radeon_icd.x86_64.json", "intel_icd.x86_64.json", "nouveau_icd.x86_64.json" };
+  static const char software[] = "lvp_icd.x86_64.json";
+#endif
+  char list[1024] = "", path[256], version[256] = "";
+  size_t len = sizeof(version), n = 0;
+  int dri_major = 0, venus = 0;
+  size_t dri_len = sizeof(dri_major);
+  int host_drm;
+
+  if (getenv("VK_DRIVER_FILES") || getenv("VK_ICD_FILENAMES") || getenv("VK_ADD_DRIVER_FILES") || getenv("AIRJITD_VK_ICD"))
+    return;
+  host_drm = (sysctlbyname("kern.pd_dri.major", &dri_major, &dri_len, 0, 0) == 0 && dri_major > 0) ||
+             (sysctlbyname("kern.version", version, &len, 0, 0) == 0 && strstr(version, "pdlinux") != 0);
+#define ADD(name) do { \
+    if (find_driver_manifest(path, sizeof path, name) && n + strlen(path) + 2 < sizeof list) \
+      n += (size_t)snprintf(list + n, sizeof list - n, "%s%s", n ? ":" : "", path); \
+  } while (0)
+  if (!host_drm) {
+    venus = find_driver_manifest(path, sizeof path, "virtio_icd.x86_64.json");
+    if (venus)
+      ADD("virtio_icd.x86_64.json");
+  }
+  for (unsigned i = 0; i < sizeof hardware / sizeof hardware[0]; i++)
+    ADD(hardware[i]);
+  ADD(software);
+#undef ADD
+  if (n)
+    setenv("VK_DRIVER_FILES", list, 1);
+  // venus has no DRI3 or dma-buf: its frames go through the window system's software path
+  if (venus && !getenv("MESA_VK_WSI_DEBUG"))
+    setenv("MESA_VK_WSI_DEBUG", "sw", 1);
+#endif
+}
+
 static int load_loader(void) {
   // the system loader by path first: a bare name finds a libvulkan an app brought along (MoltenVK apps)
   static const char *const libs[] = { "libvulkan.so.1", "libvulkan.so", "/usr/lib/libvulkan.1.dylib", "libvulkan.1.dylib", "libMoltenVK.dylib" };
@@ -652,6 +729,18 @@ static int load_loader(void) {
 
   if (gipa)
     return 0;
+  // Venus presents on a thread of its own that submits to the queue without our lock, racing the executor's
+  // submits (a fault in vn_queue_submit): present on the calling thread, which holds the lock
+  {
+    const char *pf = getenv("VN_PERF");
+    char buf[256];
+
+    if (!pf || !*pf)
+      setenv("VN_PERF", "no_async_present", 1);
+    else if (!strstr(pf, "no_async_present") && snprintf(buf, sizeof buf, "%s,no_async_present", pf) < (int)sizeof buf)
+      setenv("VN_PERF", buf, 1);
+  }
+  choose_drivers();
   // AIRJITD_VK_ICD names a driver to use without a loader (the stock macOS userland has none)
   if (getenv("AIRJITD_VK_ICD")) {
     typedef VkResult (*negotiate_fn)(uint32_t *);
@@ -680,6 +769,20 @@ static int load_loader(void) {
   return 0;
 }
 
+static int create_instance(const VkInstanceCreateInfo *info) {
+  if (!vkCreateInstance) {
+    snprintf(reason, sizeof(reason), "Vulkan loader has no vkCreateInstance entry point");
+    return -1;
+  }
+
+  VkResult result = vkCreateInstance(info, NULL, &inst);
+  if (result != VK_SUCCESS) {
+    snprintf(reason, sizeof(reason), "vkCreateInstance failed (VkResult %d)", (int)result);
+    return -1;
+  }
+  return 0;
+}
+
 // whether a device pick_device accepts exists, on a throwaway instance: the executor's own comes later, with
 // the extensions a presenter asks for
 static int probe(void) {
@@ -698,10 +801,8 @@ static int probe(void) {
     return 0;
   app.apiVersion = VK_API_VERSION_1_2;
   ici.pApplicationInfo = &app;
-  if (!vkCreateInstance || vkCreateInstance(&ici, 0, &inst) != VK_SUCCESS) {
-    snprintf(reason, sizeof(reason), "no Vulkan instance");
+  if (create_instance(&ici))
     return 0;
-  }
   vkEnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
   vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
   seen = !pick_device(&p);
@@ -756,10 +857,8 @@ static int vk_init(void) {
     }
     ici.enabledExtensionCount = n, ici.ppEnabledExtensionNames = inst_ext;
   }
-  if (!vkCreateInstance || vkCreateInstance(&ici, 0, &inst) != VK_SUCCESS) {
-    snprintf(reason, sizeof(reason), "no Vulkan instance");
+  if (create_instance(&ici))
     return -1;
-  }
 #define VK_LOAD_INSTANCE(f) f = (PFN_##f)gipa(inst, #f);
   VK_INSTANCE(VK_LOAD_INSTANCE)
   if (pick_device(&phys) < 0)
@@ -787,6 +886,7 @@ static int vk_init(void) {
 
   p2.pNext = &sg;
   vkGetPhysicalDeviceProperties2(phys, &p2);
+  software_device = p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
   gpu_remote = strstr(p2.properties.deviceName, "Venus") != 0 || strstr(p2.properties.deviceName, "Virtio") != 0;
   f2.pNext = &f11, f11.pNext = &f12, f12.pNext = &f13;
   f13.pNext = lim.bresenham ? &lr : 0;
@@ -825,6 +925,9 @@ static int vk_init(void) {
     want.shaderStorageImageArrayDynamicIndexing = lim.dyn_image_index;
     want.imageCubeArray = lim.cube_array, want.depthClamp = lim.depth_clamp, want.depthBiasClamp = lim.bias_clamp;
     want.textureCompressionBC = f2.features.textureCompressionBC;
+    // ASTC as MoltenVK offers it on an Apple family GPU: Turnip (Adreno) and others decode it; without it new_img_l
+    // finds the formats unsampled and declines
+    want.textureCompressionASTC_LDR = f2.features.textureCompressionASTC_LDR;
     want.samplerAnisotropy = f2.features.samplerAnisotropy;
     f2.features = want;
     f12 = (VkPhysicalDeviceVulkan12Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
@@ -1037,6 +1140,8 @@ static const struct {
   { VK_FORMAT_R16_SINT, 2, 'i' },             { VK_FORMAT_R16G16_SINT, 4, 'i' },
   { VK_FORMAT_R16G16B16A16_SINT, 8, 'i' },    { VK_FORMAT_R32_SINT, 4, 'i' },
   { VK_FORMAT_R32G32_SINT, 8, 'i' },          { VK_FORMAT_R32G32B32A32_SINT, 16, 'i' },
+  // ASTC 4x4 (texture.h 55-56), block compressed as the BC formats: what MoltenVK offers on an Apple family GPU
+  { VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 16, 'c' }, { VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 16, 'c' },
 };
 // fmts[] entry of R8G8B8A8_UNORM
 #define FMT_RGBA8 4
@@ -1472,7 +1577,7 @@ static VkCommandBuffer begin(void) {
   CK(vkAllocateCommandBuffers(dev, &ai, &cb));
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   CK(vkBeginCommandBuffer(cb, &bi));
-  draw_binding_cache_valid = 0;
+  draw_binding_cache_reset();
   if (resident_mode && !direct)
     batch = cb;
   if (!resident_mode && job_batch)
@@ -1961,6 +2066,11 @@ static void read_imgs(uint8_t *base, struct img **ims, unsigned n) {
   }
   submit(cb);
   job_sync();
+  // copy_i2b moved the regions to the staging piece's place in its block, the rows below read the piece itself
+  for (k = 0; k < n && k < 8; k++) {
+    for (i = 0; i < ncp[k]; i++)
+      cp[k][i].bufferOffset -= st[k].off;
+  }
   uint64_t tb = now_us(), d0 = pd_vk_last.down_bytes;
 
   for (k = 0; k < n && k < 8; k++) {
@@ -2048,6 +2158,8 @@ static struct small_buffer_entry small_buffer_cache[2][SMALL_BUFFER_CACHE];
 static unsigned reshash[RESHASH];
 static unsigned newer_residents[MAX_RESIDENT], newer_count;
 static uint64_t use_clock;
+// use_clock when the job began: what it bound since then stays until it ends
+static uint64_t job_use_mark;
 static uint8_t *res_base;
 static uint32_t res_bsize;
 
@@ -2376,6 +2488,13 @@ static uint64_t range_hash(const uint8_t *p, size_t n, unsigned site) {
     site = RH_BUFFER;
   uint64_t epoch = site == RH_BUFFER ? hash_epoch : 1;
   range_hash_stats[site].calls++;
+  // outside resident mode nothing reports writes to the bytes (a readback, a CPU store), so a remembered
+  // hash would name contents that changed: hash them every time
+  if (!res_base || !resident_mode) {
+    range_hash_stats[site].misses++, range_hash_stats[site].bytes += n;
+    pd_vk_last.buffer_hash_bytes += n;
+    return content_hash(p, n);
+  }
   if (rhashes[k].p == p && rhashes[k].n == n && rhashes[k].site == site && rhashes[k].epoch == epoch &&
       ((bisect() & 16) ? 0 : rh_newest(p, n) < rhashes[k].stamp)) {
     range_hash_stats[site].hits++;
@@ -2971,7 +3090,7 @@ static void res_destroy(struct resident *r) {
   if (r->live)
     res_index_remove(r);
   if (r->kind == RES_BUF)
-    draw_binding_cache_valid = 0;
+    draw_binding_cache_reset();
   res_set_gpu_newer(r, 0);
   if (r->kind == RES_BUF) {
     if (r->watched)
@@ -3508,7 +3627,8 @@ static struct resident *res_slot(uint32_t off, uint32_t size, uint64_t key, int 
       r = &residents[i];
       break;
     }
-    if (!residents[i].gpu_newer && (!lru || residents[i].used < lru->used))
+    if (!residents[i].gpu_newer && (!in_job || residents[i].used <= job_use_mark) &&
+        (!lru || residents[i].used < lru->used))
       lru = &residents[i];
   }
   pd_vk_last.res_lru_us += now_us() - overlap_ts;
@@ -5365,8 +5485,10 @@ static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint3
   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp->p);
   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp->pl, 0, 1, &set, 0, 0);
   push_words(sh->refl, pc, grid);
-  if (sh->refl->npc)
+  if (sh->refl->npc) {
     vkCmdPushConstants(cb, pp->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sh->refl->npc * 4, pc);
+    bound_vpc_valid = bound_fpc_valid = 0;
+  }
   vkCmdDispatch(cb, disp[0], disp[1], disp[2]);
   submit(cb);
   job_sync();
@@ -5609,7 +5731,7 @@ static int run_job(int (*fn)(void *, uint8_t *, uint32_t), void *r, uint8_t *bas
     if (arena.nbuf > ARENA_BUFS - 64 || arena.nmem > ARENA_BUFS || arena.nview > ARENA_VIEWS - 32 || arena.nbview > ARENA_VIEWS - 32 || arena.npool > ARENA_POOLS - 4 || arena.nimg > 48)
       pd_vk_flush(1);
   again:
-    in_job = 1, restart_pending = 0, job_mark = arena_mark();
+    in_job = 1, restart_pending = 0, job_mark = arena_mark(), job_use_mark = use_clock;
     rc = fn(r, base, bsize);
     in_job = 0;
     return rc;
@@ -5787,6 +5909,16 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
   }
   // the extension's fixed-function state and the attributes the vertex function reads
   if (x) {
+    // signed 8 and 16 bit formats load as unsigned, the vertex function sign extends them
+    for (k = 0; k < vs->refl->nvin; k++) {
+      unsigned loc = vs->refl->vin[k].location, f = loc < PD_VERTEX_ATTRS ? x->attr[loc].format : 0;
+      if (vs->refl->vin[k].elem != 'u')
+        continue;
+      if ((f >= 4 && f <= 6) || f == 46)
+        spec_add(vsp, A2S_SPEC_VIN_SIGNED + loc, 8);
+      else if ((f >= 16 && f <= 18) || f == 50)
+        spec_add(vsp, A2S_SPEC_VIN_SIGNED + loc, 16);
+    }
     keyw[nk++] = zimg ? zimg->t.fmt + 1 : 0;
     keyw[nk++] = x->depthState, keyw[nk++] = x->stencil[0], keyw[nk++] = x->stencil[1], keyw[nk++] = x->stencilRef;
     keyw[nk++] = x->raster;
@@ -6021,6 +6153,7 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   struct resident *attres[4] = { 0 }, *zres = 0;
   unsigned att_slot[4] = { ATTPOOL, ATTPOOL, ATTPOOL, ATTPOOL };
   const struct PDDrawExt *x = pd_draw_ext(q);
+  struct PDDrawBuffer vbuf[PD_METAL_BUFS] = { 0 }, fbuf[PD_METAL_BUFS] = { 0 };
   uint32_t vpc[A2S_MAX_PC], fpc[A2S_MAX_PC], *fw, nw = 0, natt = 0, nout = 0, k;
   uint64_t nogrid[3] = { 0, 0, 0 }, t0;
   VkImageView views[5];
@@ -6038,9 +6171,15 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   if ((q->prim == PD_PRIM_LINES || q->prim == PD_PRIM_LINE_STRIP) && !lim.bresenham)
     decline("lines without diamond exit rasterization");
   unknown_pixel = 0;
+  memcpy(vbuf, q->vbuf, sizeof(q->vbuf));
+  memcpy(fbuf, q->fbuf, sizeof(q->fbuf));
+  if (pd_draw_high_buffers(x, 1)) {
+    memcpy(vbuf + PD_DRAW_BUFS, x->vbufHigh, sizeof(x->vbufHigh));
+    memcpy(fbuf + PD_DRAW_BUFS, x->fbufHigh, sizeof(x->fbufHigh));
+  }
   if (resident_mode) {
-    presync_buffers(q->vbuf, PD_DRAW_BUFS);
-    presync_buffers(q->fbuf, PD_DRAW_BUFS);
+    presync_buffers(vbuf, PD_METAL_BUFS);
+    presync_buffers(fbuf, PD_METAL_BUFS);
     presync_textures(q->ftex, x ? x->ftexLayout : 0, PD_DRAW_TEXS);
     if (x)
       presync_textures(x->vtex, x->vtexLayout, PD_DRAW_TEXS);
@@ -6049,14 +6188,14 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   logv2("AIRJITD: vulkan draw %u/%u: translate", q->vfn, q->ffn);
   vs = translate(base + q->vmOff, q->vmSize, 0, 0);
   {
-    struct a2s_pin pins[PD_DRAW_BUFS];
+    struct a2s_pin pins[PD_METAL_BUFS];
     unsigned np = 0;
 
-    for (unsigned i = 0; i < PD_DRAW_BUFS; i++) {
-      if (!q->fbuf[i].size || q->fbuf[i].off > bsize || q->fbuf[i].size > bsize - q->fbuf[i].off)
+    for (unsigned i = 0; i < PD_METAL_BUFS; i++) {
+      if (!fbuf[i].size || fbuf[i].off > bsize || fbuf[i].size > bsize - fbuf[i].off)
         continue;
-      pins[np].metal = i, pins[np].data = base + q->fbuf[i].off;
-      pins[np].size = q->fbuf[i].size < PIN_MAX_BYTES ? q->fbuf[i].size : PIN_MAX_BYTES;
+      pins[np].metal = i, pins[np].data = base + fbuf[i].off;
+      pins[np].size = fbuf[i].size < PIN_MAX_BYTES ? fbuf[i].size : PIN_MAX_BYTES;
       np++;
     }
     fs = translate_pinned(base + q->fmOff, q->fmSize, 1, 64, pins, np);
@@ -6189,6 +6328,8 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
       external->written = 0;
       jobimgs[njobimgs] = (struct img){ external->image, external->view, fmts[att[k].fmt].vk, att[k] };
     } else if (resident_mode) {
+      // a later pass can read the whole resident image, even if this draw touches one rectangle
+      draw_rect.on = 0;
       jobimgs[njobimgs] = *res_image(base, bsize, &att[k], 0, 0, &attres[k]);
     } else {
       jobimgs[njobimgs] = attachment_img(base, bsize, &att[k]);
@@ -6217,9 +6358,9 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   vsr.r = vs->refl, fsr.r = fs->refl;
   // the vertex stage has its own textures and samplers in the extension
   ta = now_us();
-  bind_stage(&vsr, base, bsize, q->vbuf, PD_DRAW_BUFS, x ? x->vtex : q->ftex, x ? x->vsamp : q->samp, 0, &nw, wmaps, wsrc,
+  bind_stage(&vsr, base, bsize, vbuf, PD_METAL_BUFS, x ? x->vtex : q->ftex, x ? x->vsamp : q->samp, 0, &nw, wmaps, wsrc,
              x ? x->vtexLayout : 0);
-  bind_stage(&fsr, base, bsize, q->fbuf, PD_DRAW_BUFS, q->ftex, q->samp, 0, &nw, wmaps, wsrc, x ? x->ftexLayout : 0);
+  bind_stage(&fsr, base, bsize, fbuf, PD_METAL_BUFS, q->ftex, q->samp, 0, &nw, wmaps, wsrc, x ? x->ftexLayout : 0);
   prof.bind_us += now_us() - ta;
   for (k = 0; k < 4; k++) {
     fsr.att[k] = atts[k];
@@ -6445,11 +6586,13 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
     int partial = draw_rect.w && att[k].w == draw_rect.tw && att[k].h == draw_rect.th &&
                   (uint64_t)draw_rect.w * draw_rect.h < (uint64_t)att[k].w * att[k].h;
 
-    if (uploadskip_on > 0 && att_slot[k] < ATTPOOL && !partial) {
+    if (uploadskip_on > 0 && att_slot[k] < ATTPOOL) {
       uint64_t span = (uint64_t)att[k].bpr * att[k].h;
 
-      attpool[att_slot[k]].clean = 1, attpool[att_slot[k]].clean_off = att[k].off;
-      attpool[att_slot[k]].clean_hash = content_hash(base + att[k].off, span);
+      // a partial readback leaves the rest of the image as it was: it no longer equals the bridge
+      attpool[att_slot[k]].clean = !partial, attpool[att_slot[k]].clean_off = att[k].off;
+      if (!partial)
+        attpool[att_slot[k]].clean_hash = content_hash(base + att[k].off, span);
     }
   }
   if (zimg && x && (x->depthState & PD_DEPTH_WRITE || (x->stencil[0] | x->stencil[1]) & PD_STENCIL_ON))

@@ -1,5 +1,7 @@
+#import <Foundation/NSSet.h>
+#include <string.h>
 /*
- * Copyright (C) 2026, PureDarwin Project.
+ * Copyright (c) 2026 The PureDarwin Project.
  *
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -7,15 +9,23 @@
  */
 
 #import <Foundation/NSBundle.h>
+#import <Foundation/NSFileManager.h>
 #import <Foundation/NSArray.h>
 #import <Foundation/NSDictionary.h>
 #import <Foundation/NSString.h>
+#import <Foundation/NSPathUtilities.h>
 #import <Foundation/NSURL.h>
+#import <Foundation/NSValue.h>
 #include <CoreFoundation/CFBundle.h>
 #include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFURL.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+// the WebAssembly build has no dyld, so allFrameworks finds none there
+#if __has_include(<mach-o/dyld.h>)
+#include <mach-o/dyld.h>
+#define PD_HAVE_DYLD 1
+#endif
 
 // a non-owning method hands back an autoreleased object, CF creates are owned and may be NULL
 static inline id __NSAutoreleaseCF(CFTypeRef cf) {
@@ -29,17 +39,38 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     CFBundleRef _bundle;
 }
 
-+ (NSBundle *)mainBundle {
-    static NSBundle *shared = nil;
-    if (shared == nil) {
-        CFBundleRef main = CFBundleGetMainBundle();
-        if (main == NULL) {
-            return nil;
-        }
-        shared = [[self alloc] init];
-        shared->_bundle = (CFBundleRef)CFRetain(main);
+// CFBundle resolves repeated lookups to the same underlying bundle.
+- (instancetype)_initWithOwnedCFBundle:(CFBundleRef)bundle {
+    static NSMutableDictionary *instances;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (bundle == NULL) {
+        [self release];
+        return nil;
     }
-    return shared;
+
+    _bundle = bundle;
+    NSValue *key = [[NSValue alloc] initWithBytes:&bundle objCType:@encode(void *)];
+    pthread_mutex_lock(&lock);
+    if (instances == nil)
+        instances = [[NSMutableDictionary alloc] init];
+    NSBundle *existing = [[instances objectForKey:key] retain];
+    if (existing == nil)
+        [instances setObject:self forKey:key];
+    pthread_mutex_unlock(&lock);
+    [key release];
+
+    if (existing != nil) {
+        [self release];
+        return existing;
+    }
+    return self;
+}
+
++ (NSBundle *)mainBundle {
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    if (bundle == NULL)
+        return nil;
+    return [[[[self alloc] init] _initWithOwnedCFBundle:(CFBundleRef)CFRetain(bundle)] autorelease];
 }
 
 + (NSBundle *)bundleWithPath:(NSString *)path {
@@ -47,7 +78,7 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 }
 
 + (NSBundle *)bundleWithURL:(NSURL *)url {
-    return [[self alloc] initWithURL:url];
+    return [[[self alloc] initWithURL:url] autorelease];
 }
 
 // only file URLs name bundles
@@ -55,13 +86,11 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     if (![url isFileURL]) {
         return nil;
     }
-    return [self initWithPath:[url path]];
+    return [self initWithPath:[[url path] stringByResolvingSymlinksInPath]];
 }
 
 // the bundle of the binary the class was loaded from: its .framework, or the app it is part of
 + (NSBundle *)bundleForClass:(Class)aClass {
-    static NSMutableDictionary *byPath;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     const char *image = aClass != Nil ? class_getImageName(aClass) : NULL;
     NSString *path, *bundlePath = nil;
     NSRange framework;
@@ -79,17 +108,42 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     if (bundlePath == nil)
         return [self mainBundle];
 
-    pthread_mutex_lock(&lock);
-    if (byPath == nil)
-        byPath = [[NSMutableDictionary alloc] init];
-    bundle = [byPath objectForKey:bundlePath];
-    if (bundle == nil) {
-        bundle = [[[NSBundle alloc] initWithPath:bundlePath] autorelease];
-        if (bundle != nil)
-            [byPath setObject:bundle forKey:bundlePath];
-    }
-    pthread_mutex_unlock(&lock);
+    bundle = [self bundleWithPath:bundlePath];
     return bundle ?: [self mainBundle];
+}
+
+// every framework with a binary loaded in this process, found through the loaded images
++ (NSArray *)allFrameworks {
+    NSMutableArray *result = [NSMutableArray array];
+#if PD_HAVE_DYLD
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *image = _dyld_get_image_name(i);
+        NSString *path;
+        NSRange framework;
+        NSBundle *bundle;
+        if (image == NULL)
+            continue;
+        path = [NSString stringWithUTF8String:image];
+        framework = [path rangeOfString:@".framework/" options:NSBackwardsSearch];
+        if (framework.location != NSNotFound) {
+            bundle = [self bundleWithPath:[path substringToIndex:NSMaxRange(framework) - 1]];
+        } else {
+            // dyld names a framework by the real path of its binary, which PD keeps in /usr/lib as libName.dylib
+            NSString *file = [path lastPathComponent], *candidate;
+            BOOL isDirectory = NO;
+            if (![[path stringByDeletingLastPathComponent] isEqual:@"/usr/lib"] || ![file hasPrefix:@"lib"] || ![file hasSuffix:@".dylib"] || [file length] <= 9)
+                continue;
+            candidate = [NSString stringWithFormat:@"/System/Library/Frameworks/%@.framework", [file substringWithRange:NSMakeRange(3, [file length] - 9)]];
+            if (![[NSFileManager defaultManager] fileExistsAtPath:candidate isDirectory:&isDirectory] || !isDirectory)
+                continue;
+            bundle = [self bundleWithPath:candidate];
+        }
+        if (bundle != nil && ![result containsObject:bundle])
+            [result addObject:bundle];
+    }
+#endif
+    return result;
 }
 
 - (instancetype)initWithPath:(NSString *)path {
@@ -111,14 +165,9 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
         return nil;
     }
 
-    _bundle = CFBundleCreate(kCFAllocatorDefault, url);
+    CFBundleRef bundle = CFBundleCreate(kCFAllocatorDefault, url);
     CFRelease(url);
-
-    if (_bundle == NULL) {
-        [self release];
-        return nil;
-    }
-    return self;
+    return [self _initWithOwnedCFBundle:bundle];
 }
 
 - (void)dealloc {
@@ -144,6 +193,10 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     return (NSURL *)__NSAutoreleaseCF(CFBundleCopyExecutableURL(_bundle));
 }
 
+- (NSArray *)executableArchitectures {
+    return (NSArray *)__NSAutoreleaseCF(CFBundleCopyExecutableArchitectures(_bundle));
+}
+
 - (NSString *)executablePath {
     CFURLRef url = CFBundleCopyExecutableURL(_bundle);
     if (url == NULL) {
@@ -155,18 +208,57 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     return [path autorelease];
 }
 
-// the resources URL from CFBundle is relative to the bundle, so resolve it or the path is "Contents/Resources".
-- (NSString *)resourcePath {
-    CFURLRef url = CFBundleCopyResourcesDirectoryURL(_bundle);
-    if (url == NULL) {
+// CFBundle can return directory URLs relative to the bundle.
+static NSString *bundleDirectoryPath(CFURLRef url) {
+    if (url == NULL)
         return nil;
-    }
-
     CFURLRef absolute = CFURLCopyAbsoluteURL(url);
     NSString *path = (NSString *)CFURLCopyFileSystemPath(absolute, kCFURLPOSIXPathStyle);
     CFRelease(absolute);
     CFRelease(url);
-    return path;
+    return [path autorelease];
+}
+
+- (NSString *)resourcePath {
+    return bundleDirectoryPath(CFBundleCopyResourcesDirectoryURL(_bundle));
+}
+
+// helper programs sit beside the main executable
+- (NSString *)pathForAuxiliaryExecutable:(NSString *)executableName {
+    NSString *main = [self executablePath];
+    NSString *path = [[main stringByDeletingLastPathComponent] stringByAppendingPathComponent:executableName];
+
+    if (main == nil || executableName == nil)
+        return nil;
+    return [[NSFileManager defaultManager] isExecutableFileAtPath:path] ? path : nil;
+}
+
+- (NSURL *)builtInPlugInsURL {
+    return [(NSURL *)CFBundleCopyBuiltInPlugInsURL(_bundle) autorelease];
+}
+
+- (NSURL *)privateFrameworksURL {
+    return [(NSURL *)CFBundleCopyPrivateFrameworksURL(_bundle) autorelease];
+}
+
+- (NSURL *)sharedFrameworksURL {
+    return [(NSURL *)CFBundleCopySharedFrameworksURL(_bundle) autorelease];
+}
+
+- (NSString *)builtInPlugInsPath {
+    return bundleDirectoryPath(CFBundleCopyBuiltInPlugInsURL(_bundle));
+}
+
+- (NSString *)privateFrameworksPath {
+    return bundleDirectoryPath(CFBundleCopyPrivateFrameworksURL(_bundle));
+}
+
+- (NSString *)sharedFrameworksPath {
+    return bundleDirectoryPath(CFBundleCopySharedFrameworksURL(_bundle));
+}
+
+- (NSString *)sharedSupportPath {
+    return bundleDirectoryPath(CFBundleCopySharedSupportURL(_bundle));
 }
 
 // the InfoPlist.strings values over the Info.plist ones
@@ -199,6 +291,15 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 - (id)objectForInfoDictionaryKey:(NSString *)key {
     CFTypeRef value = CFBundleGetValueForInfoDictionaryKey(_bundle, (CFStringRef)key);
     return value == NULL ? nil : (__bridge id)value;
+}
+
+- (NSURL *)sharedSupportURL {
+    return [(NSURL *)CFBundleCopySharedSupportURL(_bundle) autorelease];
+}
+
+// where the store would put the receipt, whether or not one is there
+- (NSURL *)appStoreReceiptURL {
+    return [[self bundleURL] URLByAppendingPathComponent:@"Contents/_MASReceipt/receipt"];
 }
 
 - (NSURL *)resourceURL {
@@ -259,7 +360,7 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 
     NSString *path = (NSString *)CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
     CFRelease(url);
-    return path;
+    return [path autorelease];
 }
 
 // the resource from one localization's .lproj, CFBundle looks in the plain resources too
@@ -278,6 +379,12 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     NSString *path = (NSString *)CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
     CFRelease(url);
     return [path autorelease];
+}
+
+- (NSArray *)URLsForResourcesWithExtension:(NSString *)extension subdirectory:(NSString *)subpath {
+    CFArrayRef urls = CFBundleCopyResourceURLsOfType(_bundle, (CFStringRef)extension, (CFStringRef)subpath);
+
+    return urls != NULL ? (NSArray *)CFAutorelease(urls) : nil;
 }
 
 - (NSArray *)pathsForResourcesOfType:(NSString *)extension
@@ -368,6 +475,36 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
  * name rather than a per-bundle class table. */
 - (Class)classNamed:(NSString *)className {
     return NSClassFromString(className);
+}
+
++ (NSArray<NSBundle *> *)allBundles {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    NSBundle *main = [NSBundle mainBundle];
+    if (main != nil) {
+        [result addObject:main];
+        if ([main bundlePath] != nil) [seen addObject:[main bundlePath]];
+    }
+    CFArrayRef all = CFBundleGetAllBundles();
+    if (all != NULL) {
+        CFIndex n = CFArrayGetCount(all);
+        for (CFIndex i = 0; i < n; i++) {
+            CFBundleRef cb = (CFBundleRef)CFArrayGetValueAtIndex(all, i);
+            CFURLRef url = cb ? CFBundleCopyBundleURL(cb) : NULL;
+            CFStringRef pstr = url ? CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle) : NULL;
+            if (pstr != NULL) {
+                NSString *path = (NSString *)pstr;
+                if (![path hasSuffix:@".framework"] && ![seen containsObject:path]) {
+                    [seen addObject:path];
+                    NSBundle *b = [NSBundle bundleWithPath:path];
+                    if (b != nil) [result addObject:b];
+                }
+                CFRelease(pstr);
+            }
+            if (url != NULL) CFRelease(url);
+        }
+    }
+    return result;
 }
 
 @end

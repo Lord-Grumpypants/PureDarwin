@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <mach-o/dyld.h>
 
 typedef struct FSRef { UInt8 hidden[80]; } FSRef;
@@ -187,6 +188,16 @@ OSErr GetCurrentProcess(ProcessSerialNumber *psn)
     return noErr;
 }
 
+OSStatus GetProcessPID(const ProcessSerialNumber *psn, pid_t *pid)
+{
+    if (psn == NULL || pid == NULL)
+        return paramErr;
+    if (!isCurrent(psn))
+        return procNotFound;
+    *pid = getpid();
+    return noErr;
+}
+
 OSErr SameProcess(const ProcessSerialNumber *a, const ProcessSerialNumber *b, Boolean *result)
 {
     if (a == NULL || b == NULL || result == NULL)
@@ -250,6 +261,17 @@ static id sharedApp(void)
     id *app = (id *)dlsym(RTLD_DEFAULT, "NSApp");
 
     return app != NULL ? *app : nil;
+}
+
+OSErr GetFrontProcess(ProcessSerialNumber *psn)
+{
+    if (psn == NULL)
+        return paramErr;
+    *psn = (ProcessSerialNumber){0};
+    id app = sharedApp();
+    if (app == nil || !((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("isActive")))
+        return procNotFound;
+    return GetCurrentProcess(psn);
 }
 
 // TransformProcessType's activation policy, asked for before the application object exists: NSApplication's init
@@ -525,4 +547,49 @@ OSStatus UAZoomChangeFocus(const void *inRect, const void *inHighlightRect, UInt
     (void)inHighlightRect;
     (void)inType;
     return inRect ? noErr : paramErr;
+}
+
+// this process is the only one the Process Manager can name
+OSErr GetNextProcess(ProcessSerialNumber *psn)
+{
+    if (psn == NULL)
+        return paramErr;
+    if (psn->highLongOfPSN == 0 && psn->lowLongOfPSN == 0)
+        return GetCurrentProcess(psn);
+    *psn = (ProcessSerialNumber){ 0, 0 };
+    return procNotFound;
+}
+
+OSStatus GetProcessForPID(pid_t pid, ProcessSerialNumber *psn)
+{
+    if (psn == NULL)
+        return paramErr;
+    if (pid != getpid())
+        return procNotFound;
+    return GetCurrentProcess(psn);
+}
+
+CFDictionaryRef ProcessInformationCopyDictionary(const ProcessSerialNumber *psn, UInt32 infoToReturn)
+{
+    if (!isCurrent(psn))
+        return NULL;
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    long long pid = getpid();
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberLongLongType, &pid);
+    CFDictionarySetValue(d, CFSTR("pid"), n);
+    CFRelease(n);
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef ident = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (ident)
+        CFDictionarySetValue(d, kCFBundleIdentifierKey, ident);
+    char *path = executablePath();
+    if (path) {
+        CFStringRef s = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+        if (s) {
+            CFDictionarySetValue(d, kCFBundleExecutableKey, s);
+            CFRelease(s);
+        }
+        free(path);
+    }
+    return d;
 }

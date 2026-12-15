@@ -4,6 +4,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
@@ -11,6 +12,11 @@
 #include "pd_drm_fb.h"
 
 extern "C" const char *pd_driver_last_error(void);
+extern "C" int switch_to_video_console(void);
+extern "C" void vc_progress_set(boolean_t enable, uint32_t vc_delay);
+
+// set at power-off and restart once the console has the screen back, a presenter flips no more after it
+static volatile bool pd_drm_console_back;
 
 
 
@@ -36,6 +42,7 @@ class PDDRMFramebuffer : public IOFramebuffer
 	static void displayChanged(void *context);
 	static void switchTest(thread_call_param_t self, thread_call_param_t);
 	void spawnDisplays();
+	void restoreConsole();
 
 public:
 	int display() const { return fDisplay; }
@@ -60,6 +67,8 @@ public:
 		IOPixelAperture aperture, IOPixelInformation *info) override;
 	IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) override;
 	IOItemCount getDisplayModeCount(void) override;
+	// shutdown and restart give the screen back to the text console
+	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 };
 
 OSDefineMetaClassAndStructors(PDDRMFramebuffer, IOFramebuffer);
@@ -109,10 +118,22 @@ PDDRMFramebuffer::start(IOService *provider)
 	fMode = 1;
 	pd_drm_fb->changed = displayChanged;
 	pd_drm_fb->changed_context[fDisplay] = this;
-	if (!IOFramebuffer::start(provider))
+	if (!IOFramebuffer::start(provider)) {
+		pd_drm_fb->changed_context[fDisplay] = NULL;
+		if (fDisplay == 0)
+			pd_drm_fb->release();
 		return false;
+	}
 	PDDRM_FB_LOG("PDDRMFramebuffer: display %d %ux%u@%u pitch %u at phys 0x%llx, %d modes\n", fDisplay,
 		fInfo.width, fInfo.height, fInfo.refresh, fInfo.pitch, fInfo.phys, pd_drm_fb->mode_count(fDisplay));
+	// neuswc picks the framebuffer with a monitor behind it when there are several gpus
+	struct pd_drm_fb_connector connector;
+	if (pd_drm_fb->connector != NULL && pd_drm_fb->connector(fDisplay, &connector) == 0) {
+		setProperty("PDDisplayConnectorType", connector.type);
+		setProperty("PDDisplayConnected", connector.connected != 0);
+		setProperty("PDDisplayEDID", connector.edid != 0);
+		setProperty("PDDisplayInternal", connector.internal != 0);
+	}
 	registerService();
 	if (fDisplay == 0)
 		spawnDisplays();
@@ -217,6 +238,63 @@ PDDRMFramebuffer::displayChanged(void *context)
 	// a monitor that was plugged in gets its framebuffer
 	if (self->fDisplay == 0)
 		self->spawnDisplays();
+}
+
+// the display shows the buffer that lit it again and the kernel's text console draws there
+void
+PDDRMFramebuffer::restoreConsole()
+{
+	IOPlatformExpert *pe = getPlatform();
+	struct pd_drm_fb_info info;
+	uint64_t sequence, ns;
+	PE_Video video;
+
+	if (pe == NULL || pd_drm_fb == NULL || pd_drm_console_back)
+		return;
+	pd_drm_console_back = true;
+	if (pd_drm_fb->cursor_image)
+		(void)pd_drm_fb->cursor_image(fDisplay, NULL, 0, 0);
+	if (pd_drm_fb->restore_console)
+		(void)pd_drm_fb->restore_console(fDisplay);
+	else
+		(void)pd_drm_fb->flip(fDisplay, 0, &sequence, &ns);
+	if (pd_drm_fb->on_screen(fDisplay, &info) != 0 || info.phys == 0)
+		return;
+
+	bzero(&video, sizeof(video));
+	// bit 0 marks a physical address, the console maps it itself
+	video.v_baseAddr = (unsigned long)info.phys | 1;
+	video.v_rowBytes = info.pitch;
+	video.v_width = info.width;
+	video.v_height = info.height;
+	video.v_depth = 32;
+	video.v_display = kPEGraphicsMode;
+	video.v_scale = kPEScaleFactor1x;
+
+	// forget the compositor's claim, come back as text and take the console off the serial line
+	vc_progress_set(FALSE, 0);
+	pe->setConsoleInfo(&video, kPEReleaseScreen);
+	pe->setConsoleInfo(NULL, kPETextMode);
+	pe->setConsoleInfo(NULL, kPEAcquireScreen);
+	pe->setConsoleInfo(NULL, kPEEnableScreen);
+	switch_to_video_console();
+	// unpausing brings back a progress bar paused earlier, it would draw over the text
+	vc_progress_set(FALSE, 0);
+	IOLog("PDDRMFramebuffer: the text console has the screen back on display %d\n", fDisplay);
+}
+
+IOReturn
+PDDRMFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
+{
+	if (attribute == kIOSystemPowerAttribute &&
+	    (value == kIOMessageSystemPagingOff || value == kIOMessageSystemWillPowerOff ||
+	     value == kIOMessageSystemWillRestart)) {
+		// the console lives on the first display
+		if (fDisplay == 0)
+			restoreConsole();
+		return kIOReturnSuccess;
+	}
+	return IOFramebuffer::setAttribute(attribute, value);
 }
 
 IOReturn
@@ -375,8 +453,15 @@ enum {
 	kPDDRMPresenterGetInfo = 0,	// out: width, height, pitch, buffer count
 	kPDDRMPresenterFlip = 1,	// in: buffer, out: vblank sequence, time in ns
 	kPDDRMPresenterExport = 2,	// in: buffer, out: a dma-buf fd of the caller
+	// 3 to 5 are other presenters' methods (neuswc's fb_darwin.c), unsupported here
+	kPDDRMPresenterCursorImage = 6,	// in: width, height, struct: ARGB8888 premultiplied pixels,
+					// pitch width * 4; a zero size removes the cursor
+	kPDDRMPresenterCursorMove = 7,	// in: x, y of the image's top left, signed
 	kPDDRMPresenterMethodCount
 };
+
+// the largest cursor image a presenter takes
+#define kPDDRMPresenterCursorMax	64
 
 class PDDRMPresenter : public IOUserClient
 {
@@ -387,6 +472,9 @@ class PDDRMPresenter : public IOUserClient
 	static IOReturn getInfo(OSObject *target, void *reference, IOExternalMethodArguments *args);
 	static IOReturn flip(OSObject *target, void *reference, IOExternalMethodArguments *args);
 	static IOReturn exportBuffer(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn unsupported(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn cursorImage(OSObject *target, void *reference, IOExternalMethodArguments *args);
+	static IOReturn cursorMove(OSObject *target, void *reference, IOExternalMethodArguments *args);
 
 public:
 	bool start(IOService *provider) override;
@@ -415,10 +503,16 @@ PDDRMPresenter::clientClose(void)
 {
 	uint64_t sequence, ns;
 
-	if (pd_drm_fb != NULL)
+	int error = 0;
+	// a cursor the presenter left would stay over the console
+	if (pd_drm_fb && pd_drm_fb->cursor_image)
+		(void)pd_drm_fb->cursor_image(fFramebuffer->display(), NULL, 0, 0);
+	if (pd_drm_fb && pd_drm_fb->restore_console)
+		error = pd_drm_fb->restore_console(fFramebuffer->display());
+	else if (pd_drm_fb != NULL)
 		pd_drm_fb->flip(fFramebuffer->display(), 0, &sequence, &ns);
 	terminate();
-	return kIOReturnSuccess;
+	return error ? kIOReturnIOError : kIOReturnSuccess;
 }
 
 IOReturn
@@ -428,6 +522,11 @@ PDDRMPresenter::clientMemoryForType(UInt32 type, IOOptionBits *options,
 	struct pd_drm_fb_info info;
 	uint64_t phys;
 
+	if (pd_drm_fb && type <= 1 && pd_drm_fb->buffer_memory) {
+		*options = kIOMapWriteCombineCache;
+		*memory = static_cast<IOMemoryDescriptor *>(pd_drm_fb->buffer_memory(fFramebuffer->display(), type));
+		return *memory ? kIOReturnSuccess : kIOReturnNoMemory;
+	}
 	if (pd_drm_fb == NULL || type > 1 || pd_drm_fb->on_screen(fFramebuffer->display(), &info) != 0 ||
 	    pd_drm_fb->buffer(fFramebuffer->display(), (int)type, &phys) != 0)
 		return kIOReturnBadArgument;
@@ -460,6 +559,8 @@ PDDRMPresenter::flip(OSObject *target, void *reference, IOExternalMethodArgument
 
 	int display = ((PDDRMPresenter *)target)->fFramebuffer->display();
 
+	if (pd_drm_console_back)
+		return kIOReturnNotReady;
 	if (pd_drm_fb->flip(display, (int)args->scalarInput[0], &sequence, &ns) != 0)
 		return kIOReturnError;
 	// a sign of life: the first flips, then one line per thousand
@@ -490,6 +591,64 @@ PDDRMPresenter::exportBuffer(OSObject *target, void *reference, IOExternalMethod
 }
 
 IOReturn
+PDDRMPresenter::unsupported(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	return kIOReturnUnsupported;
+}
+
+// the pixels come inline up to 4 KB and in a memory descriptor above that
+IOReturn
+PDDRMPresenter::cursorImage(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	if (pd_drm_fb->cursor_image == NULL || pd_drm_console_back)
+		return kIOReturnUnsupported;
+	uint64_t width = args->scalarInput[0], height = args->scalarInput[1];
+	int display = ((PDDRMPresenter *)target)->fFramebuffer->display();
+	if (width == 0 || height == 0)
+		return pd_drm_fb->cursor_image(display, NULL, 0, 0) ? kIOReturnError : kIOReturnSuccess;
+	if (width > kPDDRMPresenterCursorMax || height > kPDDRMPresenterCursorMax)
+		return kIOReturnBadArgument;
+	IOByteCount bytes = (IOByteCount)(width * height * 4);
+	IOMemoryDescriptor *descriptor = args->structureInputDescriptor;
+	if ((descriptor ? descriptor->getLength() : args->structureInputSize) != bytes)
+		return kIOReturnBadArgument;
+	const uint32_t *pixels = (const uint32_t *)args->structureInput;
+	void *copy = NULL;
+	if (descriptor != NULL) {
+		copy = IOMalloc(bytes);
+		if (copy == NULL)
+			return kIOReturnNoMemory;
+		IOReturn ret = descriptor->prepare(kIODirectionOut);
+		if (ret == kIOReturnSuccess) {
+			if (descriptor->readBytes(0, copy, bytes) != bytes)
+				ret = kIOReturnVMError;
+			descriptor->complete(kIODirectionOut);
+		}
+		if (ret != kIOReturnSuccess) {
+			IOFree(copy, bytes);
+			return ret;
+		}
+		pixels = (const uint32_t *)copy;
+	}
+	int error = pd_drm_fb->cursor_image(display, pixels, (uint32_t)width, (uint32_t)height);
+	if (copy != NULL)
+		IOFree(copy, bytes);
+	return error ? kIOReturnError : kIOReturnSuccess;
+}
+
+IOReturn
+PDDRMPresenter::cursorMove(OSObject *target, void *reference, IOExternalMethodArguments *args)
+{
+	if (pd_drm_fb->cursor_move == NULL)
+		return kIOReturnUnsupported;
+	int64_t x = (int64_t)args->scalarInput[0], y = (int64_t)args->scalarInput[1];
+	if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX)
+		return kIOReturnBadArgument;
+	return pd_drm_fb->cursor_move(((PDDRMPresenter *)target)->fFramebuffer->display(),
+		(int32_t)x, (int32_t)y) ? kIOReturnError : kIOReturnSuccess;
+}
+
+IOReturn
 PDDRMPresenter::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
 {
@@ -497,6 +656,14 @@ PDDRMPresenter::externalMethod(uint32_t selector, IOExternalMethodArguments *arg
 		{ &PDDRMPresenter::getInfo, 0, 0, 4, 0 },
 		{ &PDDRMPresenter::flip, 1, 0, 2, 0 },
 		{ &PDDRMPresenter::exportBuffer, 1, 0, 1, 0 },
+		{ &PDDRMPresenter::unsupported, kIOUCVariableStructureSize, kIOUCVariableStructureSize,
+		  kIOUCVariableStructureSize, kIOUCVariableStructureSize },
+		{ &PDDRMPresenter::unsupported, kIOUCVariableStructureSize, kIOUCVariableStructureSize,
+		  kIOUCVariableStructureSize, kIOUCVariableStructureSize },
+		{ &PDDRMPresenter::unsupported, kIOUCVariableStructureSize, kIOUCVariableStructureSize,
+		  kIOUCVariableStructureSize, kIOUCVariableStructureSize },
+		{ &PDDRMPresenter::cursorImage, 2, kIOUCVariableStructureSize, 0, 0 },
+		{ &PDDRMPresenter::cursorMove, 2, 0, 0, 0 },
 	};
 
 	if (selector >= kPDDRMPresenterMethodCount || pd_drm_fb == NULL)

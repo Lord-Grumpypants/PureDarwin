@@ -172,6 +172,7 @@ function(_fbsdkpi_xnu_target name class)
         "${FBSDKPI_DIR}/xnu"
         "${shim}"
         "${FBSDKPI_DIR}/../Extensions/IOPCIFamily/include"
+        "${FBSDKPI_DIR}/../Extensions/IOACPIFamily/include"
         "${FBSDKPI_DIR}/../xnu/EXTERNAL_HEADERS")
     target_compile_definitions(${name}.kext PRIVATE __PRIVATE_SPI__ PDFBSD_CLASS=${class})
     target_compile_options(${name}.kext PRIVATE
@@ -200,6 +201,8 @@ function(add_fbsdkpi_library name)
     target_sources(${name}.kext PRIVATE "${FBSDKPI_DIR}/xnu/pd_fbsd_os.cpp"
         $<TARGET_OBJECTS:${name}_core> $<TARGET_OBJECTS:${name}_iflib>)
     _fbsdkpi_xnu_target(${name} ${name})
+    # pd_fbsd_os.cpp hands out acpi tables, such as the vbios in VFCT, only when it finds these headers
+    target_include_directories(${name}.kext PRIVATE "${FBSDKPI_DIR}/../Extensions/IOACPIFamily/include")
     install(TARGETS ${name}.kext DESTINATION System/Library/Extensions COMPONENT BaseSystem)
 endfunction()
 
@@ -408,6 +411,10 @@ function(add_fbsdkpi_driver name)
             "${FBSDKPI_DIR}/freebsd"
             "${FBSDKPI_DIR}/freebsd/crypto/rijndael"
             "${FBSDKPI_DIR}/haiku/freebsd_iflib/compat")
+        # pd_linux_page.c includes vm/vm_phys.h, which only the drm tree has: last, so nothing else is shadowed
+        if(NOT FD_LINUXKPI_DRM AND NOT FD_SHARED)
+            list(APPEND lkpiinc "${FBSDKPI_DIR}/drm/include")
+        endif()
         set(lkpiopt "SHELL:-include ${FBSDKPI_DIR}/pd/fbsd-extra/pd_lkpi_pre.h"
             ${FD_LKPI_OPTIONS}
             -Werror=implicit-function-declaration)

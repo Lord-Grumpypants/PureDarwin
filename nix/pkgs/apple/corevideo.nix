@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , darwinCrossToolchain
@@ -49,6 +50,7 @@ stdenv.mkDerivation {
       -I${corefoundation}/include
       -I${foundation}/usr/include
       -F${openglFramework}/System/Library/Frameworks
+      -F${coregraphics}/System/Library/Frameworks
     "
 
     echo "  CC CVDisplayLink.m"

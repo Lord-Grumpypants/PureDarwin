@@ -104,11 +104,19 @@ enum {
     kAudioFormatMPEGLayer3 = '.mp3',
     kAudioFormatOpus = 'opus',
     kAudioFormatFLAC = 'flac',
+    kAudioFormatAppleLossless = 'alac',
+    kAudioFormatMPEG4AAC_HE = 'aach',
+    kAudioFormatMPEG4AAC_LD = 'aacl',
+    kAudioFormatMPEG4AAC_ELD = 'aace',
+    kAudioFormatMPEG4AAC_HE_V2 = 'aacp',
+    kAudioFormatAC3 = 'ac-3',
+    kAudioFormatEnhancedAC3 = 'ec-3',
 };
 
 enum {
     kAudioFormatFlagIsFloat = 1U << 0,
     kAudioFormatFlagIsBigEndian = 1U << 1,
+    kLinearPCMFormatFlagIsBigEndian = 1U << 1,
     kAudioFormatFlagIsSignedInteger = 1U << 2,
     kAudioFormatFlagIsPacked = 1U << 3,
     kAudioFormatFlagIsAlignedHigh = 1U << 4,
@@ -118,7 +126,12 @@ enum {
     kLinearPCMFormatFlagIsSignedInteger = kAudioFormatFlagIsSignedInteger,
     kLinearPCMFormatFlagIsPacked = kAudioFormatFlagIsPacked,
     kLinearPCMFormatFlagIsNonInterleaved = kAudioFormatFlagIsNonInterleaved,
-    kAudioFormatFlagsNativeFloatPacked = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    kAudioFormatFlagsNativeEndian = kAudioFormatFlagIsBigEndian,
+#else
+    kAudioFormatFlagsNativeEndian = 0,
+#endif
+    kAudioFormatFlagsNativeFloatPacked = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian,
 };
 
 enum {
@@ -132,6 +145,17 @@ enum {
     kAudioChannelLayoutTag_UseChannelDescriptions = (0U << 16) | 0,
     kAudioChannelLayoutTag_UseChannelBitmap = (1U << 16) | 0,
     kAudioChannelLayoutTag_Mono = (100U << 16) | 1,
+    kAudioChannelLayoutTag_Quadraphonic = (108U << 16) | 4,
+    kAudioChannelLayoutTag_DVD_4 = (133U << 16) | 3,
+    kAudioChannelLayoutTag_DVD_6 = (135U << 16) | 5,
+    kAudioChannelLayoutTag_DVD_12 = (141U << 16) | 6,
+    kAudioChannelLayoutTag_WAVE_6_1 = (188U << 16) | 7,
+    kAudioChannelLayoutTag_WAVE_7_1 = (189U << 16) | 8,
+    kAudioChannelLayoutTag_MPEG_3_0_A = (113U << 16) | 3,
+    kAudioChannelLayoutTag_MPEG_4_0_A = (115U << 16) | 4,
+    kAudioChannelLayoutTag_MPEG_5_0_A = (117U << 16) | 5,
+    kAudioChannelLayoutTag_MPEG_5_1_A = (121U << 16) | 6,
+    kAudioChannelLayoutTag_MPEG_7_1_A = (126U << 16) | 8,
     kAudioChannelLayoutTag_Stereo = (101U << 16) | 2,
     kAudioChannelLayoutTag_Unknown = 0xFFFF0000,
 };
@@ -157,6 +181,8 @@ enum {
     kAudioChannelLabel_TopBackLeft = 16,
     kAudioChannelLabel_TopBackCenter = 17,
     kAudioChannelLabel_TopBackRight = 18,
+    kAudioChannelLabel_RearSurroundLeft = 33,
+    kAudioChannelLabel_RearSurroundRight = 34,
     kAudioChannelLabel_Mono = 42,
 };
 

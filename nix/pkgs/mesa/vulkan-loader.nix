@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , cmake
@@ -7,6 +8,7 @@
 , nativeLd
 , libSystem
 , nativeMesonTools
+, ldid
 , pkg-config
 , libX11 ? null
 , libxcb ? null
@@ -47,6 +49,11 @@ stdenv.mkDerivation {
       -e 's/CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU|CYGWIN"/CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU|CYGWIN|Darwin"/' \
       -e '/CMAKE_SYSTEM_NAME MATCHES "Linux|BSD|DragonFly|GNU|CYGWIN|Darwin"/a\    if(APPLE)\n        target_compile_definitions(platform_wsi INTERFACE VK_USE_PLATFORM_METAL_EXT VK_USE_PLATFORM_MACOS_MVK)\n    endif()' \
       CMakeLists.txt
+    # Preserve the OS error and process when the manifest cannot be opened.
+    sed -i -e '/^#include <assert.h>/a #include <errno.h>' \
+      -e '/^#include <fcntl.h>/a #include <unistd.h>' \
+      -e '/file = fopen(filename, "rb");/,+3 s/Failed to open JSON file %s", filename/Failed to open JSON file %s: %s (pid %ld)", filename, strerror(errno), (long)getpid()/' \
+      loader/loader_json.c
   '';
 
   configurePhase = ''
@@ -102,6 +109,7 @@ stdenv.mkDerivation {
       [ -L "$dylib" ] && continue
       [ -e "$dylib" ] || continue
       "$INT" -id "/usr/lib/$(basename "$dylib")" "$dylib" 2>/dev/null || true
+      ${ldid}/bin/ldid -S "$dylib"
     done
 
     runHook postInstall

@@ -21,6 +21,9 @@
 #include <stdatomic.h>
 
 const int64_t NSURLSessionTransferSizeUnknown = -1LL;
+const float NSURLSessionTaskPriorityLow = 0.25f;
+const float NSURLSessionTaskPriorityDefault = 0.5f;
+const float NSURLSessionTaskPriorityHigh = 0.75f;
 
 NSErrorDomain const NSURLErrorDomain = @"NSURLErrorDomain";
 NSString *const NSURLErrorFailingURLErrorKey = @"NSErrorFailingURLKey";
@@ -119,6 +122,7 @@ NSString *const NSURLErrorFailingURLStringErrorKey = @"NSErrorFailingURLStringKe
 @end
 
 @implementation NSURLSessionTask
+@synthesize priority = _priority;
 
 - (instancetype)_initWithSession:(NSURLSession *)session request:(NSURLRequest *)request completion:(id)completion {
     static atomic_uint nextIdentifier;
@@ -129,6 +133,7 @@ NSString *const NSURLErrorFailingURLStringErrorKey = @"NSErrorFailingURLStringKe
         _originalRequest = [request copy];
         _completion = [completion copy];
         _state = NSURLSessionTaskStateSuspended;
+        _priority = NSURLSessionTaskPriorityDefault;
     }
     return self;
 }
@@ -585,6 +590,27 @@ static NSURL *downloadFile(NSData *data) {
     });
 }
 
+// a session here keeps no list of its tasks, so it reports none
+- (void)getTasksWithCompletionHandler:(void (^)(NSArray *dataTasks, NSArray *uploadTasks, NSArray *downloadTasks))completionHandler {
+    if (completionHandler == nil)
+        return;
+    void (^handler)(NSArray *, NSArray *, NSArray *) = [completionHandler copy];
+    [_delegateQueue addOperationWithBlock:^{
+        handler([NSArray array], [NSArray array], [NSArray array]);
+        [handler release];
+    }];
+}
+
+- (void)getAllTasksWithCompletionHandler:(void (^)(NSArray *tasks))completionHandler {
+    if (completionHandler == nil)
+        return;
+    void (^handler)(NSArray *) = [completionHandler copy];
+    [_delegateQueue addOperationWithBlock:^{
+        handler([NSArray array]);
+        [handler release];
+    }];
+}
+
 - (void)finishTasksAndInvalidate {
     [self invalidateAndCancel];
 }
@@ -617,5 +643,46 @@ static NSURL *downloadFile(NSData *data) {
 - (NSArray *)transactionMetrics { return _transactionMetrics ?: [NSArray array]; }
 - (NSDateInterval *)taskInterval { return _taskInterval; }
 - (NSUInteger)redirectCount { return _redirectCount; }
+
+@end
+
+@implementation NSURLSessionWebSocketMessage
+
+- (instancetype)initWithData:(NSData *)data {
+    if ((self = [super init]) != nil)
+        _data = [data copy];
+    return self;
+}
+
+- (instancetype)initWithString:(NSString *)string {
+    if ((self = [super init]) != nil)
+        _string = [string copy];
+    return self;
+}
+
+- (void)dealloc {
+    [_data release];
+    [_string release];
+    [super dealloc];
+}
+
+- (NSURLSessionWebSocketMessageType)type {
+    return _string != nil ? NSURLSessionWebSocketMessageTypeString : NSURLSessionWebSocketMessageTypeData;
+}
+
+- (NSData *)data { return _data; }
+- (NSString *)string { return _string; }
+
+@end
+
+@implementation NSURLSession (NSURLSessionWebSocketTask)
+
+- (NSURLSessionWebSocketTask *)webSocketTaskWithURL:(NSURL *)url {
+    return [self webSocketTaskWithRequest:[NSURLRequest requestWithURL:url]];
+}
+
+- (NSURLSessionWebSocketTask *)webSocketTaskWithRequest:(NSURLRequest *)request {
+    return [[[NSURLSessionWebSocketTask alloc] _initWithSession:self request:request completion:nil] autorelease];
+}
 
 @end

@@ -15,6 +15,7 @@
 #include "IOVirtIOGPUPresenter.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread_call.h>
 #include <sys/errno.h>
 #include <sys/random.h>
@@ -71,6 +72,7 @@ enum {
     VIRTIO_GPU_CMD_SUBMIT_3D             = 0x0207,
     VIRTIO_GPU_CMD_GET_CAPSET_INFO       = 0x0108,
     VIRTIO_GPU_CMD_GET_CAPSET            = 0x0109,
+    VIRTIO_GPU_CMD_GET_EDID              = 0x010a,
     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB  = 0x010c,
     VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB     = 0x0208,
     VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB   = 0x0209,
@@ -84,12 +86,14 @@ enum {
     VIRTIO_GPU_RESP_OK_DISPLAY_INFO  = 0x1101,
     VIRTIO_GPU_RESP_OK_CAPSET_INFO   = 0x1102,
     VIRTIO_GPU_RESP_OK_CAPSET        = 0x1103,
+    VIRTIO_GPU_RESP_OK_EDID          = 0x1104,
     VIRTIO_GPU_RESP_OK_MAP_INFO      = 0x1106,
 };
 
 // virtio-gpu device feature bits (low word). VIRGL = 3D/OpenGL support.
 enum {
     VIRTIO_GPU_F_VIRGL         = (1u << 0),
+    VIRTIO_GPU_F_EDID          = (1u << 1),
     VIRTIO_GPU_F_RESOURCE_BLOB = (1u << 3),
     VIRTIO_GPU_F_CONTEXT_INIT  = (1u << 4),
 };
@@ -141,6 +145,9 @@ struct VGpuRespDisplayInfo {
     VGpuCtrlHdr hdr;
     VGpuDisplayOne pmodes[kMaxScanouts];
 };
+
+struct VGpuGetEdid { VGpuCtrlHdr hdr; uint32_t scanout; uint32_t padding; };
+struct VGpuRespEdid { VGpuCtrlHdr hdr; uint32_t size; uint32_t padding; uint8_t edid[1024]; };
 
 struct VGpuResourceCreate2D {
     VGpuCtrlHdr hdr;
@@ -729,7 +736,7 @@ IOVirtIOGPU::gpuSetScanoutResource(uint32_t resourceId, uint32_t width,
         width = fWidth;
         height = fHeight;
     }
-    if (width == 0 || height == 0 || width > fWidth || height > fHeight)
+    if (width == 0 || height == 0 || width > fWidth || height > fHeight || fConsoleRestored)
         return false;
 
     if (!gpuSetScanout(0, resourceId, width, height))
@@ -790,7 +797,7 @@ IOVirtIOGPU::presenterShow(uint32_t scanout, uint32_t resourceId, uint32_t width
     uint32_t w = 0, h = 0;
 
     if (scanout >= kMaxDisplays || !fPresenting[scanout] || !scanoutSize(scanout, &w, &h) ||
-        w != width || h != height)
+        w != width || h != height || (scanout == 0 && fConsoleRestored))
         return false;
     if (!gpuTransferToHost2D(resourceId, 0, 0, width, height) ||
         !gpuSetScanout(scanout, resourceId, width, height) ||
@@ -1025,6 +1032,81 @@ IOVirtIOGPU::setConsoleDrawing(bool enable)
     DEBUG("kernel console %s\n", enable ? "resumed" : "paused for client");
 }
 
+// the scanout goes back to the driver's own framebuffer and the kernel's text console draws there again
+void
+IOVirtIOGPU::restoreConsole()
+{
+    IOPlatformExpert *pe = getPlatform();
+
+    if (pe == NULL || fFbBase == NULL || fConsoleRestored)
+        return;
+    IOLockLock(fCtrlLock);
+    fConsoleRestored = true;
+    fNativePresent = false;
+    fPresentPending = false;
+    IOLockUnlock(fCtrlLock);
+
+    if (gpuSetScanout(0, fResourceId, fWidth, fHeight)) {
+        IOLockLock(fCtrlLock);
+        fScanoutResourceId = fResourceId;
+        fScanoutWidth = fWidth;
+        fScanoutHeight = fHeight;
+        IOLockUnlock(fCtrlLock);
+    }
+
+    PE_Video video;
+    bzero(&video, sizeof(video));
+    video.v_baseAddr = (unsigned long)fFbBase;
+    video.v_rowBytes = fPitch;
+    video.v_width = fWidth;
+    video.v_height = fHeight;
+    video.v_depth = 32;
+    video.v_display = kPEGraphicsMode;
+    video.v_scale = kPEScaleFactor1x;
+
+    // forget the compositor's claim, come back as text and take the console off the serial line
+    vc_progress_set(FALSE, 0);
+    pe->setConsoleInfo(&video, kPEReleaseScreen);
+    pe->setConsoleInfo(NULL, kPETextMode);
+    pe->setConsoleInfo(NULL, kPEAcquireScreen);
+    pe->setConsoleInfo(NULL, kPEEnableScreen);
+    fConsolePaused = false;
+    switch_to_video_console();
+    // unpausing brings back a progress bar paused earlier, it would draw over the text
+    vc_progress_set(FALSE, 0);
+    // the periodic flush pushes what the console draws from here on
+    gpuTransferToHost2D(fResourceId, 0, 0, fWidth, fHeight);
+    gpuResourceFlush(fResourceId, 0, 0, fWidth, fHeight);
+    IOLog("IOVirtIOGPU: the text console has the screen back\n");
+}
+
+IOReturn
+IOVirtIOGPU::systemShutdown(void *target, void *, UInt32 messageType, IOService *,
+                            void *messageArgument, vm_size_t)
+{
+    IOVirtIOGPU *self = (IOVirtIOGPU *)target;
+
+    if (messageType != kIOMessageSystemPagingOff && messageType != kIOMessageSystemWillPowerOff &&
+        messageType != kIOMessageSystemWillRestart)
+        return kIOReturnUnsupported;
+    self->restoreConsole();
+    if (messageArgument != NULL)
+        ((IOPowerStateChangeNotification *)messageArgument)->returnValue = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn
+IOVirtIOGPU::setAttribute(IOSelect attribute, uintptr_t value)
+{
+    if (attribute == kIOSystemPowerAttribute &&
+        (value == kIOMessageSystemPagingOff || value == kIOMessageSystemWillPowerOff ||
+         value == kIOMessageSystemWillRestart)) {
+        restoreConsole();
+        return kIOReturnSuccess;
+    }
+    return super::setAttribute(attribute, value);
+}
+
 void
 IOVirtIOGPU::releasePresentOwnership()
 {
@@ -1039,7 +1121,7 @@ IOVirtIOGPU::releasePresentOwnership()
 bool
 IOVirtIOGPU::gpuPresent(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
 {
-    if (!fFbBase || x >= fWidth || y >= fHeight)
+    if (!fFbBase || x >= fWidth || y >= fHeight || fConsoleRestored)
         return false;
     if (width > fWidth - x)
         width = fWidth - x;
@@ -1259,6 +1341,20 @@ IOVirtIOGPU::gpu3DCreateResource(uint32_t resId, uint32_t target, uint32_t forma
     return sent && resp.type == VIRTIO_GPU_RESP_OK_NODATA;
 }
 
+// fields: target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags
+bool
+IOVirtIOGPU::gpu3DCreateResourceEx(uint32_t resId, const uint32_t fields[10])
+{
+    VGpuResourceCreate3D req; bzero(&req, sizeof(req));
+    req.hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D;
+    req.resource_id = resId;
+    memcpy(&req.target, fields, 10 * sizeof(uint32_t));
+
+    VGpuCtrlHdr resp; bzero(&resp, sizeof(resp));
+    return sendCommand(&req, sizeof(req), &resp, sizeof(resp)) &&
+           resp.type == VIRTIO_GPU_RESP_OK_NODATA;
+}
+
 bool
 IOVirtIOGPU::gpu3DCtxAttachResource(uint32_t ctxId, uint32_t resId)
 {
@@ -1277,7 +1373,7 @@ IOVirtIOGPU::gpu3DTransfer(bool toHost, uint32_t ctxId, uint32_t resId,
                            uint32_t x, uint32_t y, uint32_t z,
                            uint32_t w, uint32_t h, uint32_t d,
                            uint32_t level, uint32_t stride, uint64_t offset,
-                           uint64_t fenceId)
+                           uint64_t fenceId, uint32_t layerStride)
 {
     VGpuTransferHost3D req; bzero(&req, sizeof(req));
     req.hdr.type = toHost ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D
@@ -1293,6 +1389,7 @@ IOVirtIOGPU::gpu3DTransfer(bool toHost, uint32_t ctxId, uint32_t resId,
     req.resource_id = resId;
     req.level = level;
     req.stride = stride;
+    req.layer_stride = layerStride;
 
     VGpuCtrlHdr resp; bzero(&resp, sizeof(resp));
     return sendCommand(&req, sizeof(req), &resp, sizeof(resp)) &&
@@ -2035,14 +2132,14 @@ IOVirtIOGPU::start(IOService *provider)
     // device clear FEATURES_OK. Plain virtio-gpu-pci offers no VIRGL and
     // still gets a clean 2D bring-up with driver features 0.
     uint32_t devFeat = fTransport.deviceFeaturesLow();
-    uint32_t drvFeat = devFeat & (VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_RESOURCE_BLOB |
+    uint32_t drvFeat = devFeat & (VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID | VIRTIO_GPU_F_RESOURCE_BLOB |
                                   VIRTIO_GPU_F_CONTEXT_INIT | VIRTIO_RING_F_INDIRECT_DESC);
     if (!fTransport.negotiateFeatures(drvFeat)) {
         DEBUG("device rejected feature negotiation\n");
         return false;
     }
     DEBUG("features: device=0x%08x acked=0x%08x (virgl %s)\n",
-          devFeat, drvFeat, drvFeat ? "on" : "off");
+          devFeat, drvFeat, (drvFeat & VIRTIO_GPU_F_VIRGL) ? "on" : "off");
 
     fFeatures = drvFeat;
     if (!fTransport.initQueue(&fControlQ, /*queue 0 = controlq*/ 0, 256)) {
@@ -2180,9 +2277,47 @@ IOVirtIOGPU::start(IOService *provider)
     if (fFlushCall)
         scheduleFlush();
 
+    fShutdownNotifier = getPMRootDomain()->registerInterest(gIOPriorityPowerStateInterest,
+                                                            systemShutdown, this, NULL);
+
+    publishDisplayState();
     registerService();
     updateDisplays();
     return true;
+}
+
+// whether scanout 0 has a display, the same properties PDDRMFramebuffer sets, so neuswc can pick
+// the gpu with a monitor: the host turns the scanout on, and with the edid feature it answers an EDID
+void
+IOVirtIOGPU::publishDisplayState()
+{
+    VGpuCtrlHdr req; bzero(&req, sizeof(req));
+    req.type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
+    VGpuRespDisplayInfo info; bzero(&info, sizeof(info));
+    bool connected = sendCommand(&req, sizeof(req), &info, sizeof(info)) &&
+                     info.hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO && info.pmodes[0].enabled;
+    bool edid = false;
+
+    if (fFeatures & VIRTIO_GPU_F_EDID) {
+        static const uint8_t header[8] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+        VGpuGetEdid get; bzero(&get, sizeof(get));
+        VGpuRespEdid *resp = IONew(VGpuRespEdid, 1);
+
+        get.hdr.type = VIRTIO_GPU_CMD_GET_EDID;
+        get.scanout = 0;
+        if (resp != NULL) {
+            bzero(resp, sizeof(*resp));
+            edid = sendCommand(&get, sizeof(get), resp, sizeof(*resp)) &&
+                   resp->hdr.type == VIRTIO_GPU_RESP_OK_EDID && resp->size >= 128 &&
+                   memcmp(resp->edid, header, sizeof(header)) == 0;
+            IODelete(resp, VGpuRespEdid, 1);
+        }
+    }
+    setProperty("PDDisplayConnectorType", "Virtual");
+    setProperty("PDDisplayConnected", connected);
+    setProperty("PDDisplayEDID", edid);
+    setProperty("PDDisplayInternal", false);
+    IOLog("IOVirtIOGPU: scanout 0 %s, %s\n", connected ? "on" : "off", edid ? "EDID read" : "no EDID");
 }
 
 void
@@ -2193,6 +2328,10 @@ IOVirtIOGPU::stop(IOService *provider)
             fDisplays[i]->gpuGone();
     }
     DEBUG("stop %p\n", provider);
+    if (fShutdownNotifier != NULL) {
+        fShutdownNotifier->remove();
+        fShutdownNotifier = NULL;
+    }
 
     // Leaving the console parked would take the machine's last output path
     // with the driver.

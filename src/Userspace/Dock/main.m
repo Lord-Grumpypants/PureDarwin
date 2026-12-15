@@ -8,7 +8,9 @@
 
 #import <AppKit/AppKit.h>
 #import "PDMenuServer.h"
+#import <AppKit/NSInterfaceTheme.h>
 #include <sys/sysctl.h>
+#include <libproc.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
@@ -23,6 +25,7 @@ uint32_t notify_post(const char *name);
 uint32_t notify_register_check(const char *name, int *out_token);
 uint32_t notify_set_state(int token, uint64_t state64);
 uint32_t notify_cancel(int token);
+uint32_t notify_check(int token, int *check);
 #endif
 
 @interface NSWindow (PDBlur)
@@ -180,11 +183,14 @@ static BOOL magnify = YES;
     // the demo's dark dock, rgba(40,40,42,.35) inside a 15% white edge
     BOOL dark = [[NSAppearance currentDrawingAppearance] _isDark];
 
-    [[NSColor colorWithCalibratedWhite:1 alpha:dark ? 0.15 : 0.4] setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:BAR_R yRadius:BAR_R] fill];
-    [(dark ? [NSColor colorWithCalibratedRed:40 / 255.0 green:40 / 255.0 blue:42 / 255.0 alpha:0.35]
-           : [NSColor colorWithCalibratedWhite:1 alpha:0.28]) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bar, 1, 1) xRadius:BAR_R - 1 yRadius:BAR_R - 1] fill];
+    // a theme may give the bar its own art
+    if (!PDThemeDrawPart(@"dockBackground", nil, bar, [self isFlipped], dark)) {
+        [[NSColor colorWithCalibratedWhite:1 alpha:dark ? 0.15 : 0.4] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:BAR_R yRadius:BAR_R] fill];
+        [(dark ? [NSColor colorWithCalibratedRed:40 / 255.0 green:40 / 255.0 blue:42 / 255.0 alpha:0.35]
+               : [NSColor colorWithCalibratedWhite:1 alpha:0.28]) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bar, 1, 1) xRadius:BAR_R - 1 yRadius:BAR_R - 1] fill];
+    }
 
     for (DockItem *item in _items) {
         NSRect r = item->frame;
@@ -200,6 +206,8 @@ static BOOL magnify = YES;
             r.origin.y += 6;
         }
         [item->icon drawInRect:r fromRect:NSZeroRect operation:NSCompositeSourceOver fraction:1];
+        if (item->running && PDThemeDrawPart(@"dockIndicator", nil, NSMakeRect(NSMidX(item->frame) - 4, NSMinY(item->frame) - 7, 8, 8), [self isFlipped], dark))
+            continue;
         if (item->running) {
             [[NSColor colorWithCalibratedWhite:dark ? 1 : 0 alpha:dark ? 0.75 : 0.65] setFill];
             [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(item->frame) - 2, NSMinY(item->frame) - 5, 4, 4)] fill];
@@ -256,15 +264,21 @@ static BOOL magnify = YES;
 
 @implementation DockTipView
 
+// built once: looking a font up by name can read the font files, which a hover must never wait on
 + (NSDictionary *)attributes
 {
-    NSFont *font = [NSFont fontWithName:@"Inter-Regular" size:12];
+    static NSDictionary *attributes;
 
-    if (font == nil)
-        font = [NSFont systemFontOfSize:12];
-    return @{ NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
-        return [NSColor colorWithCalibratedWhite:[a _isDark] ? 0.93 : 0.1 alpha:1];
-    }] };
+    if (attributes == nil) {
+        NSFont *font = [NSFont fontWithName:@"Inter-Regular" size:12];
+
+        if (font == nil)
+            font = [NSFont systemFontOfSize:12];
+        attributes = [@{ NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+            return [NSColor colorWithCalibratedWhite:[a _isDark] ? 0.93 : 0.1 alpha:1];
+        }] } retain];
+    }
+    return attributes;
 }
 
 - (void)setText:(NSString *)text
@@ -281,10 +295,12 @@ static BOOL magnify = YES;
 
     [[NSColor clearColor] setFill];
     NSRectFill([self bounds]);
-    [[NSColor colorWithCalibratedWhite:0 alpha:0.06] setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(NSInsetRect(b, -1, -1), 0, -1) xRadius:6 yRadius:6] fill];
-    [[NSColor colorWithCalibratedWhite:[[NSAppearance currentDrawingAppearance] _isDark] ? 0.17 : 0.94 alpha:0.92] setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:b xRadius:5 yRadius:5] fill];
+    if (!PDThemeDrawPart(@"dockLabel", nil, b, [self isFlipped], [[NSAppearance currentDrawingAppearance] _isDark])) {
+        [[NSColor colorWithCalibratedWhite:0 alpha:0.06] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(NSInsetRect(b, -1, -1), 0, -1) xRadius:6 yRadius:6] fill];
+        [[NSColor colorWithCalibratedWhite:[[NSAppearance currentDrawingAppearance] _isDark] ? 0.17 : 0.94 alpha:0.92] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:b xRadius:5 yRadius:5] fill];
+    }
     [_text drawAtPoint:NSMakePoint(floor(NSMidX(b) - size.width / 2), floor(NSMidY(b) - size.height / 2))
         withAttributes:[DockTipView attributes]];
 }
@@ -300,16 +316,17 @@ static BOOL magnify = YES;
     DockTipView *_tipView;
     NSArray *_items;
     NSString *_picture;
+    NSArray *_extra;
+    int _prefsToken;
 }
 - (void)reopenProcess:(pid_t)pid;
 @end
 
 @implementation DockController
 
-// read fresh each time, Settings writes these from its own process
+// the values as last synchronized, checkPrefs re-reads the file when another process says it changed
 - (id)pref:(NSString *)key
 {
-    CFPreferencesAppSynchronize(CFSTR("org.puredarwin.Dock"));
     return [(id)CFPreferencesCopyAppValue((CFStringRef)key, CFSTR("org.puredarwin.Dock")) autorelease];
 }
 
@@ -370,9 +387,15 @@ static BOOL magnify = YES;
         DockItem *item = [[[DockItem alloc] init] autorelease];
 
         if (entry == [NSNull null]) {
+            for (NSString *app in _extra)
+                [items addObject:[self itemForApp:app]];
             item->separator = YES;
         } else {
             NSString *png = [[NSBundle mainBundle] pathForResource:entry[1] ofType:@"png"];
+
+            // an image without the app gets no tile for it
+            if ([entry[2] length] > 0 && ![[NSFileManager defaultManager] fileExistsAtPath:entry[2]])
+                continue;
 
             item->label = [entry[0] retain];
             item->path = [entry[2] retain];
@@ -383,6 +406,77 @@ static BOOL magnify = YES;
         [items addObject:item];
     }
     return items;
+}
+
+// a tile for an app that is not in the fixed list, shown while it runs
+- (DockItem *)itemForApp:(NSString *)app
+{
+    DockItem *item = [[[DockItem alloc] init] autorelease];
+    NSBundle *bundle = [NSBundle bundleWithPath:app];
+    NSDictionary *info = [bundle infoDictionary];
+    NSString *name = [info objectForKey:@"CFBundleDisplayName"];
+    NSString *png = [app stringByAppendingPathComponent:@"Contents/Resources/AppIcon.png"];
+    NSString *iconFile = [info objectForKey:@"CFBundleIconFile"];
+
+    if (![name isKindOfClass:[NSString class]])
+        name = [info objectForKey:@"CFBundleName"];
+    if (![name isKindOfClass:[NSString class]])
+        name = [[app lastPathComponent] stringByDeletingPathExtension];
+    item->label = [name retain];
+    item->path = [app retain];
+    item->executable = [[[bundle executablePath] lastPathComponent] retain];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:png] && [iconFile isKindOfClass:[NSString class]]) {
+        png = [[app stringByAppendingPathComponent:@"Contents/Resources"] stringByAppendingPathComponent:iconFile];
+        if ([[png pathExtension] length] == 0)
+            png = [png stringByAppendingPathExtension:@"icns"];
+    }
+    item->icon = [[NSImage alloc] initWithContentsOfFile:png];
+    if (item->icon == nil)
+        item->icon = [[[NSWorkspace sharedWorkspace] iconForFile:app] retain];
+    return item;
+}
+
+// the .app bundles running now that have no fixed tile, agents and background apps left out
+- (NSArray *)runningExtraApps
+{
+    NSMutableArray *apps = [NSMutableArray array];
+    pid_t pids[2048];
+    int n = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof(pids)) / (int)sizeof(pid_t);
+
+    for (int i = 0; i < n; i++) {
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        NSString *exe, *app;
+        NSRange r;
+        BOOL fixed = NO;
+
+        if (pids[i] <= 0 || proc_pidpath(pids[i], path, sizeof(path)) <= 0)
+            continue;
+        exe = [NSString stringWithUTF8String:path];
+        r = [exe rangeOfString:@".app/Contents/MacOS/"];
+        if (r.location == NSNotFound)
+            continue;
+        app = [exe substringToIndex:r.location + 4];
+        for (DockItem *item in _items)
+            fixed |= item->path != nil && [item->path isEqualToString:app] && ![_extra containsObject:app];
+        if (fixed || [apps containsObject:app] || [app hasPrefix:@"/System/Library/CoreServices/"])
+            continue;
+        // read once per bundle, this runs every second on the thread that draws the bar
+        static NSMutableDictionary *hidden;
+        NSNumber *hide;
+
+        if (hidden == nil)
+            hidden = [[NSMutableDictionary alloc] init];
+        if ((hide = [hidden objectForKey:app]) == nil) {
+            NSDictionary *info = [[NSBundle bundleWithPath:app] infoDictionary];
+            hide = @([[info objectForKey:@"LSUIElement"] boolValue] || [[info objectForKey:@"LSBackgroundOnly"] boolValue]);
+            [hidden setObject:hide forKey:app];
+        }
+        if ([hide boolValue])
+            continue;
+        [apps addObject:app];
+    }
+    [apps sortUsingSelector:@selector(compare:)];
+    return apps;
 }
 
 // centred 6px above the bottom edge, the margin hangs below the screen
@@ -426,6 +520,7 @@ static BOOL magnify = YES;
 
 - (void)checkPrefs
 {
+    CFPreferencesAppSynchronize(CFSTR("org.puredarwin.Dock"));
     NSString *picture = [self pref:@"DesktopPicture"] ?: @"Sunset";
     id size = [self pref:@"TileSize"], mag = [self pref:@"Magnify"];
     CGFloat tile = size != nil ? MIN(MAX([size doubleValue], 32), 72) : 48;
@@ -463,6 +558,9 @@ static BOOL magnify = YES;
 
     [self updateRunning:nil];
     [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(updateRunning:) userInfo:nil repeats:YES];
+
+    // Settings and Image Viewer post this after writing the Dock's prefs, the timer checks it without touching the file
+    notify_register_check("org.puredarwin.Dock.prefs", &_prefsToken);
 }
 
 // a tile shows its dot while a process with the bundle's executable name is alive
@@ -471,12 +569,13 @@ static BOOL magnify = YES;
     int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
     struct kinfo_proc *procs = NULL;
 
-    if (timer != nil)
-        [self checkPrefs];
     size_t len = 0;
     NSMutableDictionary *names = [NSMutableDictionary dictionary];
     BOOL changed = NO;
+    int prefsChanged = 0;
 
+    if (timer != nil && _prefsToken != 0 && notify_check(_prefsToken, &prefsChanged) == NOTIFY_STATUS_OK && prefsChanged)
+        [self checkPrefs];
     if (sysctl(mib, 3, NULL, &len, NULL, 0) == 0 && (procs = malloc(len + 16 * sizeof(*procs))) != NULL) {
         len += 16 * sizeof(*procs);
         if (sysctl(mib, 3, procs, &len, NULL, 0) == 0) {
@@ -503,6 +602,16 @@ static BOOL magnify = YES;
     }
     if (changed)
         [_bar setNeedsDisplay:YES];
+
+    NSArray *extra = [self runningExtraApps];
+    if (![extra isEqualToArray:_extra ? _extra : @[]]) {
+        [_extra release];
+        _extra = [extra retain];
+        [_tip orderOut:nil];
+        [self makeBar];
+        [self placeDock];
+        [self updateRunning:nil];
+    }
 }
 
 - (void)dockBar:(DockBarView *)bar clickedItem:(DockItem *)item

@@ -1,5 +1,6 @@
 #include "fb.h"
 #include "compositor.h"
+#include "dmabuf.h"
 #include "mode.h"
 #include "internal.h"
 #include "output.h"
@@ -20,6 +21,9 @@
 #ifdef PD_VIRTIO_CURSOR
 #include <pd_virgl_shim.h>
 #endif
+
+// how many times GL is tried on the display's own GPU before the session settles for the CPU
+#define GL_START_TRIES 5
 
 struct swc_fb swc_fb;
 
@@ -157,6 +161,88 @@ failure:
 	fb_cursor_has_image = false;
 	fb_cursor_width = fb_cursor_height = 0;
 }
+#elif defined(ENABLE_DARWIN_FB)
+// the presenter's hardware cursor (PDDRMFramebuffer): the kernel clips it to the first display and
+// moves it at the next vblank, so a pointer move repaints nothing
+#define FB_CURSOR_MAX 64
+static bool fb_cursor_failed, fb_cursor_has_image;
+static uint32_t fb_cursor_pixels[FB_CURSOR_MAX * FB_CURSOR_MAX];
+
+static void
+fb_cursor_give_up(void)
+{
+	fprintf(stderr, "neuswc: presenter hardware cursor unavailable; using software cursor\n");
+	if (fb_cursor_has_image)
+		(void)framebuffer_cursor_image(NULL, 0, 0);
+	fb_cursor_failed = true;
+	fb_cursor_has_image = false;
+}
+
+bool
+fb_hardware_cursor_active(void)
+{
+	return !fb_cursor_failed && fb_cursor_has_image;
+}
+
+bool
+fb_set_hardware_cursor(struct wld_buffer *buffer, int32_t hotspot_x,
+                       int32_t hotspot_y)
+{
+	(void)hotspot_x;
+	(void)hotspot_y;
+	if (fb_cursor_failed)
+		return false;
+	// the presenter shows it on the first display only, the others draw it themselves
+	if (framebuffer_extra_count() > 0) {
+		fb_cursor_give_up();
+		return false;
+	}
+	if (!buffer) {
+		if (fb_cursor_has_image && !framebuffer_cursor_image(NULL, 0, 0)) {
+			fb_cursor_give_up();
+			return false;
+		}
+		fb_cursor_has_image = false;
+		return true;
+	}
+	// too large for the presenter: this image is drawn in software, a later one may fit
+	if (buffer->width == 0 || buffer->height == 0 || buffer->width > FB_CURSOR_MAX ||
+	    buffer->height > FB_CURSOR_MAX || buffer->pitch < buffer->width * 4 ||
+	    !wld_map(buffer)) {
+		if (fb_cursor_has_image)
+			(void)framebuffer_cursor_image(NULL, 0, 0);
+		fb_cursor_has_image = false;
+		return false;
+	}
+	if (!buffer->map) {
+		wld_unmap(buffer);
+		if (fb_cursor_has_image)
+			(void)framebuffer_cursor_image(NULL, 0, 0);
+		fb_cursor_has_image = false;
+		return false;
+	}
+	for (uint32_t y = 0; y < buffer->height; y++)
+		memcpy(fb_cursor_pixels + (size_t)y * buffer->width,
+		       (uint8_t *)buffer->map + (size_t)y * buffer->pitch,
+		       (size_t)buffer->width * 4);
+	wld_unmap(buffer);
+	if (!framebuffer_cursor_image(fb_cursor_pixels, buffer->width, buffer->height)) {
+		fb_cursor_give_up();
+		return false;
+	}
+	fb_cursor_has_image = true;
+	return true;
+}
+
+void
+fb_move_hardware_cursor(int32_t x, int32_t y, int32_t hotspot_x,
+                        int32_t hotspot_y)
+{
+	(void)hotspot_x;
+	(void)hotspot_y;
+	if (fb_hardware_cursor_active() && !framebuffer_cursor_move(x, y))
+		fb_cursor_give_up();
+}
 #endif
 
 void
@@ -257,7 +343,16 @@ gpu_renderer(void)
 	char display_gpu[16];
 	renderer = NULL;
 	if (framebuffer_gpu_scanout_available() && framebuffer_gpu_pci_id(display_gpu, sizeof(display_gpu))) {
-		renderer = wld_gl_create_renderer_on(display_gpu);
+		// the display can come up before its GPU can make a GL context: on an Ivy Bridge laptop the first try
+		// sometimes failed and the whole session stayed on the CPU, so give it a few seconds before giving up
+		for (int try = 1; try <= GL_START_TRIES; try++) {
+			renderer = wld_gl_create_renderer_on(display_gpu);
+			if (renderer || try == GL_START_TRIES)
+				break;
+			fprintf(stderr, "neuswc: GL on %s failed, try %d of %d, trying again in a second\n",
+			        display_gpu, try, GL_START_TRIES);
+			sleep(1);
+		}
 		fprintf(stderr, "neuswc: the display is on %s, GL %s there\n", display_gpu, renderer ? "started" : "failed");
 	}
 	if (!renderer)
@@ -327,8 +422,13 @@ fb_initialize(void)
 	gpu.mode = gpu_mode();
 	if (gpu.mode != GPU_OFF) {
 		swc_fb.backend.renderer = gpu_renderer();
-		if (swc_fb.backend.renderer)
+		if (swc_fb.backend.renderer) {
 			gpu.active = true;
+			// a GPU client's buffers then go to the screen with no copy through memory
+			// linux-dmabuf imported by this renderer (checked in a PD VM on virgl: AppKit windows reach the compositor without a read back), ARGON_DMABUF=0 turns it off
+			if (!getenv("ARGON_DMABUF") || strcmp(getenv("ARGON_DMABUF"), "0") != 0)
+				swc_dmabuf_create_gl(swc.display, swc_fb.backend.renderer);
+		}
 	}
 	if (!swc_fb.backend.renderer) {
 		// the GL attempt already said why it fell back
@@ -448,6 +548,7 @@ fb_create_screens(struct wl_list *screens)
 	if (!output) {
 		return false;
 	}
+	output->subpixel = framebuffer_subpixel();
 	screen = screen_new(output);
 	if (!screen) {
 		output_destroy(output);
@@ -632,14 +733,26 @@ gpu_present_flip(struct wld_buffer *buffer, struct wld_buffer *cursor, int32_t c
 		fb_stats_add(0, start);
 		return true;
 	}
+	int acquired = framebuffer_acquire_back(back);
+	if (acquired <= 0) {
+		pixman_region32_fini(&both);
+		if (acquired == 0) {
+			compositor_damage_all();
+			return true;
+		}
+		return false;
+	}
 	result = wld_gl_present_scanout(swc_fb.backend.renderer, buffer, cursor, cursor_x, cursor_y,
 	                                all ? NULL : &both, back);
 	const pixman_box32_t *e = pixman_region32_extents(&both);
 	unsigned long long pixels = (unsigned long long)(e->x2 - e->x1) * (e->y2 - e->y1);
 	pixman_region32_fini(&both);
-	if (result == WLD_GL_PRESENT_FAILED)
+	if (result == WLD_GL_PRESENT_FAILED) {
+		framebuffer_cancel_back(back);
 		return false;
+	}
 	if (!framebuffer_flip(back)) {
+		framebuffer_cancel_back(back);
 		fprintf(stderr, "neuswc: the presenter refused a flip to buffer %d\n", back);
 		return false;
 	}
@@ -829,7 +942,7 @@ fb_present(struct wld_buffer *buffer, int32_t origin_x, int32_t origin_y)
 			cursor = pointer->cursor.buffer;
 			cursor_x = pointer->cursor.view.geometry.x - origin_x;
 			cursor_y = pointer->cursor.view.geometry.y - origin_y;
-		#ifdef PD_VIRTIO_CURSOR
+		#if defined(PD_VIRTIO_CURSOR) || defined(ENABLE_DARWIN_FB)
 			if (fb_hardware_cursor_active())
 				cursor = NULL;
 		#endif
@@ -845,7 +958,7 @@ fb_present(struct wld_buffer *buffer, int32_t origin_x, int32_t origin_y)
 		cursor = pointer->cursor.buffer;
 		cursor_x = pointer->cursor.view.geometry.x - origin_x;
 		cursor_y = pointer->cursor.view.geometry.y - origin_y;
-	#ifdef PD_VIRTIO_CURSOR
+	#if defined(PD_VIRTIO_CURSOR) || defined(ENABLE_DARWIN_FB)
 		if (fb_hardware_cursor_active())
 			cursor = NULL;
 	#endif

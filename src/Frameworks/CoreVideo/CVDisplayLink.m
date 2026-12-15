@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 #import <CoreVideo/CVDisplayLink.h>
 
 #include <mach/mach_time.h>
@@ -29,11 +30,17 @@ enum {
 
 @end
 
-static void fillTimeStamp(CVTimeStamp *t, uint64_t frame, uint64_t start, uint64_t period) {
+static uint64_t displayLinkPeriod(void) {
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    return (uint64_t)(1e9 / 60.0 * timebase.denom / timebase.numer);
+}
+
+static void fillTimeStamp(CVTimeStamp *t, uint64_t hostTime, uint64_t period) {
     memset(t, 0, sizeof *t);
     t->videoTimeScale = pdTimeScale;
-    t->videoTime = (int64_t)frame * pdRefreshPeriod;
-    t->hostTime = start + frame * period;
+    t->videoTime = (int64_t)(hostTime / period) * pdRefreshPeriod;
+    t->hostTime = hostTime;
     t->rateScalar = 1.0;
     t->videoRefreshPeriod = pdRefreshPeriod;
     t->flags = pdTimeStampValid;
@@ -41,22 +48,20 @@ static void fillTimeStamp(CVTimeStamp *t, uint64_t frame, uint64_t start, uint64
 
 static void *displayLinkThread(void *arg) {
     CVDisplayLink *link = arg;
-    mach_timebase_info_data_t tb;
-    uint64_t start = mach_absolute_time(), period, frame = 0;
+    uint64_t period = displayLinkPeriod();
+    uint64_t frameTime = mach_absolute_time() / period * period;
     unsigned generation = link->_generation;
 
-    mach_timebase_info(&tb);
-    period = (uint64_t)(1e9 / 60.0 * tb.denom / tb.numer);
     while (link->_running && link->_generation == generation) {
         CVTimeStamp now, out;
         CVOptionFlags flagsOut = 0;
 
-        frame++;
-        mach_wait_until(start + frame * period);
+        frameTime += period;
+        mach_wait_until(frameTime);
         if (!link->_running || link->_generation != generation)
             break;
-        fillTimeStamp(&now, frame, start, period);
-        fillTimeStamp(&out, frame + 1, start, period);
+        fillTimeStamp(&now, mach_absolute_time(), period);
+        fillTimeStamp(&out, frameTime + period, period);
 
         pthread_mutex_lock(&link->_callbackLock);
         if (link->_running && link->_generation == generation && link->_callback != NULL) {
@@ -84,7 +89,7 @@ static void *displayLinkThread(void *arg) {
     [super dealloc];
 }
 
--(void)start {
+-(CVReturn)start {
     _generation++;
     _running = YES;
     // the thread holds the link until it notices the stop
@@ -92,9 +97,10 @@ static void *displayLinkThread(void *arg) {
     if (pthread_create(&_thread, NULL, displayLinkThread, self) != 0) {
         _running = NO;
         [self release];
-        return;
+        return kCVReturnAllocationFailed;
     }
     pthread_detach(_thread);
+    return kCVReturnSuccess;
 }
 
 // as on macOS a stop returns once a callback in progress has finished, so the caller may free what it uses
@@ -178,8 +184,9 @@ CVReturn CVDisplayLinkStart(CVDisplayLinkRef self) {
     if (CVDisplayLinkIsRunning(self))
         return kCVReturnDisplayLinkAlreadyRunning;
 
-    [self start];
-    return kCVReturnSuccess;
+    if (self->_callback == NULL)
+        return kCVReturnDisplayLinkCallbacksNotSet;
+    return [self start];
 }
 
 CVReturn CVDisplayLinkStop(CVDisplayLinkRef self) {
@@ -205,3 +212,33 @@ void CVDisplayLinkRelease(CVDisplayLinkRef self) {
 }
 
 @end
+
+// The query and callbacks share the host-time epoch.
+CVReturn CVDisplayLinkGetCurrentTime(CVDisplayLinkRef link, CVTimeStamp *outTime)
+{
+    if (link == NULL || outTime == NULL)
+        return kCVReturnInvalidArgument;
+    fillTimeStamp(outTime, mach_absolute_time(), displayLinkPeriod());
+    return kCVReturnSuccess;
+}
+
+typedef CVReturn (^PDDisplayLinkOutputHandler)(CVDisplayLinkRef, const CVTimeStamp *, const CVTimeStamp *, CVOptionFlags, CVOptionFlags *);
+
+static CVReturn handlerTrampoline(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *outputTime,
+    CVOptionFlags flagsIn, CVOptionFlags *flagsOut, void *context) {
+    return ((PDDisplayLinkOutputHandler)context)(link, now, outputTime, flagsIn, flagsOut);
+}
+
+// the handler becomes the callback's context, kept for the life of the process like the link that calls it
+CVReturn CVDisplayLinkSetOutputHandler(CVDisplayLinkRef self, PDDisplayLinkOutputHandler handler) {
+    if (self == nil || handler == nil)
+        return kCVReturnInvalidArgument;
+    return CVDisplayLinkSetOutputCallback(self, handlerTrampoline, [handler copy]);
+}
+
+// host time is mach_absolute_time, so its frequency is the ticks per second of the timebase
+double CVGetHostClockFrequency(void) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return 1e9 * (double)tb.denom / (double)tb.numer;
+}

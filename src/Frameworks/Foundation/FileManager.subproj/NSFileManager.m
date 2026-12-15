@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026, PureDarwin Project.
+ * Copyright (c) 2026 The PureDarwin Project.
  *
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -8,6 +8,7 @@
 
 #import <Foundation/NSFileManager.h>
 #import <Foundation/NSArray.h>
+#import <Foundation/NSBundle.h>
 #import <Foundation/NSData.h>
 #import <Foundation/NSDate.h>
 #import <Foundation/NSDictionary.h>
@@ -71,6 +72,7 @@ NSString *const NSFileCreationDate = @"NSFileCreationDate";
 NSString *const NSFileOwnerAccountName = @"NSFileOwnerAccountName";
 NSString *const NSFileGroupOwnerAccountName = @"NSFileGroupOwnerAccountName";
 NSString *const NSFilePosixPermissions = @"NSFilePosixPermissions";
+NSString *const NSFileProtectionComplete = @"NSFileProtectionComplete";
 NSString *const NSFileSystemFileNumber = @"NSFileSystemFileNumber";
 
 /* Depth-first walk, yielding paths relative to the root the way Cocoa does. */
@@ -169,6 +171,50 @@ static void _setPOSIXError(NSError **error) {
     }
 }
 
+// the same walk, handing out file URLs: hidden files and the contents of subdirectories can be left out
+@interface NSURLDirectoryEnumerator : NSDirectoryEnumerator {
+    NSString *_urlRoot;
+    NSDirectoryEnumerationOptions _options;
+}
+- (instancetype)initWithPath:(NSString *)path options:(NSDirectoryEnumerationOptions)options;
+@end
+
+@implementation NSURLDirectoryEnumerator
+
+- (instancetype)initWithPath:(NSString *)path options:(NSDirectoryEnumerationOptions)options {
+    if ((self = [super initWithPath:path]) != nil) {
+        _urlRoot = [path copy];
+        _options = options;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_urlRoot release];
+    [super dealloc];
+}
+
+- (id)nextObject {
+    NSString *relative;
+
+    while ((relative = [super nextObject]) != nil) {
+        NSString *full = [_urlRoot stringByAppendingPathComponent:relative];
+        BOOL isDirectory = NO;
+
+        if ((_options & NSDirectoryEnumerationSkipsHiddenFiles) && [[relative lastPathComponent] hasPrefix:@"."]) {
+            [self skipDescendants];
+            continue;
+        }
+        if ((_options & NSDirectoryEnumerationSkipsSubdirectoryDescendants) &&
+            [[NSFileManager defaultManager] fileExistsAtPath:full isDirectory:&isDirectory] && isDirectory)
+            [self skipDescendants];
+        return [NSURL fileURLWithPath:full];
+    }
+    return nil;
+}
+
+@end
+
 @implementation NSFileManager
 
 + (NSFileManager *)defaultManager {
@@ -177,6 +223,11 @@ static void _setPOSIXError(NSError **error) {
         shared = [[self alloc] init];
     }
     return shared;
+}
+
+- (id<NSObject, NSCopying, NSCoding>)ubiquityIdentityToken {
+    // There is no iCloud Drive account service in this environment.
+    return nil;
 }
 
 - (NSString *)stringWithFileSystemRepresentation:(const char *)string
@@ -417,6 +468,107 @@ static void _setPOSIXError(NSError **error) {
     return result;
 }
 
+- (BOOL)copyItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error {
+    return [self copyItemAtPath:[source path] toPath:[destination path] error:error];
+}
+
+- (BOOL)linkItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error {
+    return [self linkItemAtPath:[source path] toPath:[destination path] error:error];
+}
+
+- (BOOL)removeItemAtURL:(NSURL *)url error:(NSError **)error {
+    return [self removeItemAtPath:[url path] error:error];
+}
+
+- (BOOL)createSymbolicLinkAtURL:(NSURL *)url withDestinationURL:(NSURL *)destination error:(NSError **)error {
+    return [self createSymbolicLinkAtPath:[url path] withDestinationPath:[destination path] error:error];
+}
+
+// the trash is a folder in the home directory, a name clash gets a counter before the extension
+- (BOOL)trashItemAtURL:(NSURL *)url resultingItemURL:(NSURL **)outResultingURL error:(NSError **)error {
+    NSString *trash = [NSHomeDirectory() stringByAppendingPathComponent:@".Trash"];
+    if (![self createDirectoryAtPath:trash withIntermediateDirectories:YES attributes:nil error:error])
+        return NO;
+    NSString *name = [[url path] lastPathComponent];
+    NSString *target = [trash stringByAppendingPathComponent:name];
+    for (int n = 2; [self fileExistsAtPath:target] && n < 10000; n++) {
+        NSString *base = [name stringByDeletingPathExtension], *ext = [name pathExtension];
+        NSString *numbered = [NSString stringWithFormat:@"%@ %d", base, n];
+        target = [trash stringByAppendingPathComponent:[ext length] ? [numbered stringByAppendingPathExtension:ext] : numbered];
+    }
+    if (![self moveItemAtPath:[url path] toPath:target error:error])
+        return NO;
+    if (outResultingURL)
+        *outResultingURL = [NSURL fileURLWithPath:target];
+    return YES;
+}
+
+// resource keys are accepted and not prefetched, a URL carries no cached values here
+- (NSArray<NSURL *> *)contentsOfDirectoryAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray *)keys
+                                       options:(NSDirectoryEnumerationOptions)mask error:(NSError **)error {
+    NSArray *names = [self contentsOfDirectoryAtPath:[url path] error:error];
+    if (names == nil)
+        return nil;
+    NSMutableArray *urls = [NSMutableArray arrayWithCapacity:[names count]];
+    for (NSString *name in names) {
+        if ((mask & NSDirectoryEnumerationSkipsHiddenFiles) && [name hasPrefix:@"."])
+            continue;
+        BOOL isDir = NO;
+        NSString *full = [[url path] stringByAppendingPathComponent:name];
+        [self fileExistsAtPath:full isDirectory:&isDir];
+        [urls addObject:[NSURL fileURLWithPath:full isDirectory:isDir]];
+    }
+    return urls;
+}
+
+- (NSArray<NSURL *> *)mountedVolumeURLsIncludingResourceValuesForKeys:(NSArray *)keys options:(NSVolumeEnumerationOptions)options {
+    return [NSArray arrayWithObject:[NSURL fileURLWithPath:@"/" isDirectory:YES]];
+}
+
+- (BOOL)getRelationship:(NSURLRelationship *)outRelationship ofDirectoryAtURL:(NSURL *)directoryURL toItemAtURL:(NSURL *)otherURL
+                  error:(NSError **)error {
+    NSString *dir = [[directoryURL path] stringByStandardizingPath], *item = [[otherURL path] stringByStandardizingPath];
+    if ([dir isEqualToString:item])
+        *outRelationship = NSURLRelationshipSame;
+    else if ([item hasPrefix:[dir hasSuffix:@"/"] ? dir : [dir stringByAppendingString:@"/"]])
+        *outRelationship = NSURLRelationshipContains;
+    else
+        *outRelationship = NSURLRelationshipOther;
+    return YES;
+}
+
+- (BOOL)getRelationship:(NSURLRelationship *)outRelationship ofDirectory:(NSSearchPathDirectory)directory inDomain:(NSSearchPathDomainMask)domain
+            toItemAtURL:(NSURL *)url error:(NSError **)error {
+    NSURL *dir = [self URLForDirectory:directory inDomain:domain appropriateForURL:nil create:NO error:error];
+    if (dir == nil)
+        return NO;
+    return [self getRelationship:outRelationship ofDirectoryAtURL:dir toItemAtURL:url error:error];
+}
+
+- (NSString *)displayNameAtPath:(NSString *)path {
+    return [path lastPathComponent];
+}
+
+- (NSURL *)homeDirectoryForCurrentUser {
+    return [NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES];
+}
+
+- (NSURL *)temporaryDirectory {
+    return [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+}
+
+// an app group's shared directory, made on first use as macOS does
+- (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+    if ([groupIdentifier length] == 0 || [groupIdentifier rangeOfString:@"/"].location != NSNotFound) {
+        return nil;
+    }
+    NSString *path = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Group Containers"] stringByAppendingPathComponent:groupIdentifier];
+    if (![self createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:NULL]) {
+        return nil;
+    }
+    return [NSURL fileURLWithPath:path isDirectory:YES];
+}
+
 - (BOOL)moveItemAtURL:(NSURL *)source toURL:(NSURL *)destination error:(NSError **)error {
     return [self moveItemAtPath:[source path] toPath:[destination path] error:error];
 }
@@ -539,23 +691,45 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
     }
 
     if (S_ISDIR(info.st_mode)) {
-        if (mkdir(to, info.st_mode & 07777) != 0 && errno != EEXIST) {
+        BOOL created = mkdir(to, info.st_mode & 07777) == 0;
+        if (!created && errno != EEXIST) {
             _setPOSIXError(error);
             return NO;
         }
 
-        NSArray<NSString *> *entries = [self contentsOfDirectoryAtPath:source
-                                                                 error:error];
-        NSUInteger count = [entries count];
-        for (NSUInteger i = 0; i < count; i++) {
-            NSString *name = [entries objectAtIndex:i];
-            if (![self copyItemAtPath:[source stringByAppendingPathComponent:name]
-                               toPath:[destination stringByAppendingPathComponent:name]
-                                error:error]) {
+        mode_t restoreMode = 0;
+        BOOL restore = NO;
+        if (created) {
+            struct stat destinationInfo;
+            if (lstat(to, &destinationInfo) != 0) {
+                _setPOSIXError(error);
+                return NO;
+            }
+            restoreMode = destinationInfo.st_mode & 07777;
+            // Populate the new directory before restoring the source permissions.
+            restore = (restoreMode & S_IRWXU) != S_IRWXU;
+            if (restore && chmod(to, restoreMode | S_IRWXU) != 0) {
+                _setPOSIXError(error);
                 return NO;
             }
         }
-        return YES;
+
+        NSArray<NSString *> *entries = [self contentsOfDirectoryAtPath:source
+                                                                 error:error];
+        BOOL copied = entries != nil;
+        for (NSString *name in entries) {
+            if (![self copyItemAtPath:[source stringByAppendingPathComponent:name]
+                               toPath:[destination stringByAppendingPathComponent:name]
+                                error:error]) {
+                copied = NO;
+                break;
+            }
+        }
+        if (restore && chmod(to, restoreMode) != 0 && copied) {
+            _setPOSIXError(error);
+            return NO;
+        }
+        return copied;
     }
 
     return _copyFileBytes(from, to, info.st_mode, error);
@@ -745,6 +919,21 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
     return [[[NSDirectoryEnumerator alloc] initWithPath:path] autorelease];
 }
 
+- (NSDirectoryEnumerator *)enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray *)keys options:(NSDirectoryEnumerationOptions)mask errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler {
+    NSString *path = [url path];
+    BOOL isDirectory = NO;
+
+    if (path == nil || ![self fileExistsAtPath:path isDirectory:&isDirectory]) {
+        if (handler != nil) {
+            NSError *error = [NSError errorWithDomain:NSCocoaErrorDomain code:260 userInfo:nil];
+
+            handler(url, error);
+        }
+        return nil;
+    }
+    return [[[NSURLDirectoryEnumerator alloc] initWithPath:path options:mask] autorelease];
+}
+
 - (NSArray<NSString *> *)subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
     BOOL directory = NO;
     NSMutableArray *paths;
@@ -843,6 +1032,11 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
         *error = nil;
     }
     return ok;
+}
+
+
+- (NSString *)stringWithFileSystemRepresentation:(const char *)str {
+    return str ? [NSString stringWithUTF8String:str] : nil;
 }
 
 @end

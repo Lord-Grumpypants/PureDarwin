@@ -22,6 +22,10 @@ void pdos_panic(const char *msg) __attribute__((noreturn));
 
 // time, microseconds since boot
 int64_t pdos_uptime_us(void);
+// CLOCK_MONOTONIC as Darwin's libc computes it, the calendar less kern.boottime: the clock a linux uapi's
+// absolute deadlines from userspace are on. It is not the kernel's uptime: without an RTC the calendar starts
+// some seconds into it (26.6 s on the X13s)
+int64_t pdos_user_monotonic_ns(void);
 void pdos_delay_us(uint64_t us);
 void pdos_sleep_us(uint64_t us);
 
@@ -120,11 +124,12 @@ int pdos_pci_msix_count(void *dev);
 // pci index 0 is the legacy line and 1 up are msi vectors, a device tree index n is the n-th interrupt
 typedef int (*pdos_intr_fn)(void *arg);
 void *pdos_intr_install(void *dev, int index, pdos_intr_fn fn, void *arg);
-void pdos_intr_remove(void *cookie);
+int pdos_intr_remove(void *cookie);
 
 // device tree, a node is an opaque IORegistryEntry in the device tree plane
 // property data stays valid while the node does, returns 0 when found
 int pdos_dt_prop(void *node, const char *name, const void **data, uint32_t *len);
+int pdos_nub_set_string(void *nub, const char *key, const char *value);
 void *pdos_dt_parent(void *node);
 // children in order, NULL past the last one
 void *pdos_dt_child(void *node, int index);

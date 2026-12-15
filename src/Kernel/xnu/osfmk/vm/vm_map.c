@@ -5737,6 +5737,7 @@ vm_map_protect_preflight(
 
 	if ((new_prot & VM_PROT_WRITE) &&
 	    (new_prot & VM_PROT_ALLEXEC) &&
+	    !map->pd_wx_ok &&
 #if XNU_TARGET_OS_OSX
 	    map->pmap != kernel_pmap &&
 	    (vm_map_cs_enforcement(map)
@@ -16185,6 +16186,15 @@ vm_map_is_alien(
 	return VM_MAP_IS_ALIEN(map);
 }
 
+void
+vm_map_set_pd_wx_ok(
+	vm_map_t map)
+{
+	vm_map_ilk_lock(map);
+	map->pd_wx_ok = true;
+	vm_map_ilk_unlock(map);
+}
+
 #if XNU_TARGET_OS_OSX
 void
 vm_map_mark_alien(
@@ -19535,6 +19545,28 @@ vm_map_set_tpro_range(
 
 	vmlp_api_end(VM_MAP_SET_TPRO_RANGE, 0);
 	return TRUE;
+}
+
+/*
+ * PureDarwin: a task run by the PDPolyglot runtime needs the x86_64 commpage at
+ * 0x7fffffe00000, past MACH_VM_MAX_ADDRESS on arm64. The 16K kernels translate
+ * 47 bits of user VA (T0SZ 17), in 4K maps too, so the map can grow to cover it.
+ */
+void
+vm_map_pdpolyglot_extend(
+	vm_map_t map)
+{
+#if defined(__arm64__) && __ARM_16K_PG__ && !__ARM64_PMAP_SUBPAGE_L1__
+	const vm_map_offset_t pdpolyglot_max = 0x00007FFFFFE02000ULL;
+
+	vm_map_ilk_lock(map);
+	if (map->max_offset < pdpolyglot_max) {
+		map->max_offset = pdpolyglot_max;
+	}
+	vm_map_ilk_unlock(map);
+#else
+	(void)map;
+#endif
 }
 
 /*

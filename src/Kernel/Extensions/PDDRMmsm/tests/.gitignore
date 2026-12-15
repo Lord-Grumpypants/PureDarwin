@@ -1,0 +1,5 @@
+test_smmu500
+test_a6xx
+test_display
+test_syncobj
+test_pgtable

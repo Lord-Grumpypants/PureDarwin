@@ -20,6 +20,14 @@ struct pd_drm_fb_info {
 	uint32_t refresh;	// Hz
 };
 
+// what drives a display, so userspace can tell a monitor from an output that only claims one
+struct pd_drm_fb_connector {
+	char type[16];		// the connector type's name: eDP, LVDS, DP, HDMI-A, VGA...
+	uint32_t connected;	// the connector reports a display
+	uint32_t edid;		// and the display answered with an EDID
+	uint32_t internal;	// a built-in panel: eDP, LVDS or DSI
+};
+
 struct pd_drm_fb_mode {
 	uint32_t width;
 	uint32_t height;
@@ -56,6 +64,15 @@ struct pd_drm_fb_ops {
 	// called for each display after a connector change was handled, set by its framebuffer
 	void (*changed)(void *context);
 	void *changed_context[PD_DRM_FB_MAX_DISPLAYS];
+	void *(*buffer_memory)(int display, int index); // optional retained IOMemoryDescriptor
+	int (*restore_console)(int display); // when the console is separate from the flip pair
+	// optional hardware cursor, applied at a following vblank without waiting for it: an
+	// ARGB8888 premultiplied image with a tight pitch (NULL or a zero size for none), and its
+	// top left in display coordinates, which may lie partly off the display
+	int (*cursor_image)(int display, const uint32_t *pixels, uint32_t width, uint32_t height);
+	int (*cursor_move)(int display, int32_t x, int32_t y);
+	// optional, the connector the display follows
+	int (*connector)(int display, struct pd_drm_fb_connector *out);
 };
 extern struct pd_drm_fb_ops *pd_drm_fb;
 

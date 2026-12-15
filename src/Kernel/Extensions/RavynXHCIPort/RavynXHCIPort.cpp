@@ -3,7 +3,7 @@
  * (bulk-only transport) enumeration.
  *
  * Copyright (C) 2026 ravynOS Project. All rights reserved.
- * Copyright (c) 2026 The PureDarwin Project (Vali0004). Written for PureDarwin
+ * Copyright (c) 2026 The PureDarwin Project. Written for PureDarwin
  * from the structure of ravynOS's RavynAHCIPort, and contributed to ravynOS.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -179,6 +179,43 @@ mapBARFromAssignedAddresses(IOPCIDevice         * provider,
 // base sits past the MCFG ECAM window (0xE0000000-0xF0000000), a normally unused gap on q35
 #define MMIO32_FALLBACK_BASE 0xF0000000ULL
 
+static IOPCIDevice *
+parentBridge(IOPCIDevice *provider)
+{
+    IOService *bus = provider->getProvider();
+    return bus ? OSDynamicCast(IOPCIDevice, bus->getProvider()) : NULL;
+}
+
+// behind a PCI-to-PCI bridge a BAR only decodes inside the bridge's memory window. firmware puts the
+// Thunderbolt 3 xHCIs of a MacBookPro13,3 at the window base, which is where Linux finds them
+static bool
+bridgeWindowBase(IOPCIDevice *bridge, uint64_t size, uint64_t *outBase)
+{
+    const uint32_t range = bridge->configRead32(kPCI2PCIMemoryRange);
+    const uint64_t base = (uint64_t)(range & 0xFFF0U) << 16;
+    const uint64_t limit = (uint64_t)(range & 0xFFF00000U) | 0xFFFFFU;
+    const uint64_t aligned = (base + (size - 1)) & ~(size - 1);
+    XHCI_Log("bridge memory window 0x%llx-0x%llx", (unsigned long long)base, (unsigned long long)limit);
+    if (base > limit || aligned + (size - 1) > limit) return false;
+    *outBase = aligned;
+    return true;
+}
+
+// a function in D3hot does not decode its BARs, and with No_Soft_Reset clear the move to D0 resets
+// them, so wake it before the BAR is sized and programmed
+static void
+wakeToD0(IOPCIDevice *dev, const char *what)
+{
+    UInt8 pm = 0;
+    if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pm) || !pm) return;
+    const uint16_t pmcsr = dev->configRead16(pm + 4);
+    if ((pmcsr & kPCIPMCSPowerStateMask) == kPCIPMCSPowerStateD0) return;
+    XHCI_Log("%s in D%u (PMCSR=%04x), moving it to D0", what,
+            (unsigned)(pmcsr & kPCIPMCSPowerStateMask), (unsigned)pmcsr);
+    dev->configWrite16(pm + 4, pmcsr & ~(uint16_t)(kPCIPMCSPowerStateMask | kPCIPMCSPMEStatus));
+    IOSleep(10);
+}
+
 // always size the BAR, real hardware needs more than a fixed 0x2000 window and doorbell access past
 // the mapping faults. a nonzero *outBase is kept, otherwise a new base is programmed
 static bool
@@ -222,7 +259,9 @@ sizeAndAssignBAR0(IOPCIDevice *provider, uint64_t *outBase, uint64_t *outSize)
 
     uint64_t base = *outBase;
     if (!haveBase) {
-        base = (MMIO32_FALLBACK_BASE + (size - 1)) & ~(size - 1);
+        IOPCIDevice *bridge = parentBridge(provider);
+        if (!bridge || !bridgeWindowBase(bridge, size, &base))
+            base = (MMIO32_FALLBACK_BASE + (size - 1)) & ~(size - 1);
         provider->configWrite32(kIOPCIConfigBaseAddress0, (uint32_t)(base & 0xFFFFFFF0U) | (origBar0 & 0xFU));
         if (is64) provider->configWrite32(kIOPCIConfigBaseAddress1, (uint32_t)(base >> 32));
     }
@@ -242,6 +281,9 @@ mapBARFromConfig(IOPCIDevice         * provider,
                  IOMemoryMap        ** outMap)
 {
     if (!provider || !outDesc || !outMap) return false;
+    IOPCIDevice *bridge = parentBridge(provider);
+    if (bridge) wakeToD0(bridge, "bridge");
+    wakeToD0(provider, "controller");
     const uint16_t cmd  = provider->configRead16(kIOPCIConfigCommand);
     const uint32_t bar0 = provider->configRead32(kIOPCIConfigBaseAddress0);
     const uint32_t bar1 = provider->configRead32(kIOPCIConfigBaseAddress1);
@@ -275,10 +317,11 @@ mapBARFromConfig(IOPCIDevice         * provider,
     return true;
 }
 
-#define kA733Compatible     "allwinner,sunxi-plat-dwc3"
 // a dwc3 core, published by the platform expert from inside its vendor wrapper
 #define kDWC3Compatible     "snps,dwc3"
 #define kTegraXHCIName      "pd,tegra210-xhci"
+// the allwinner a733's usb3.1 wrapper node, its dwc3 is a child the platform expert does not publish
+#define kA733DWC3Compatible "allwinner,sunxi-plat-dwc3"
 
 static bool
 isCompatible(IOService *provider, const char *compat)
@@ -294,58 +337,13 @@ IOService *
 RavynXHCIPort::probe(IOService *provider, SInt32 *score)
 {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci && !isCompatible(provider, kA733Compatible) && !isCompatible(provider, kDWC3Compatible) &&
+    if (!pci && !isCompatible(provider, kDWC3Compatible) &&
+        !isCompatible(provider, kA733DWC3Compatible) &&
         strcmp(provider->getName(), kTegraXHCIName) != 0)
         return NULL;
     if (score) *score += 1000;
     return super::probe(provider, score);
 }
-
-// a733 soc blocks used to bring up dwc3 in host mode, values read back from the bsp kernel
-#define kA733CCUPhys        0x02002000ULL
-#define kA733PCKPhys        0x07060000ULL   // pck-600, one ppu per domain at domain << 12
-#define kPCK_PCIE           7               // the usb/pcie bus master sits in this one
-#define kPCK_USB2           8
-#define kA733RPIOPhys       0x07025000ULL
-#define kA733RCCUPhys       0x07010000ULL
-#define kRCCU_VDD_GATING    0x250           // bit 3 isolates sys from usb, bit 8 usb from cpus
-#define kA733DWC3Phys       0x06a00000ULL
-#define kA733DWC3Len        0x00100000ULL
-#define kA733U2PHYPhys      0x06b00000ULL
-#define kA733SerdesPhys     0x06c00000ULL   // hsi subsystem top: the usb3.1 controller's bus clocks
-#define kSUBSYS_USB3P1_BGR  0x0008
-#define kUSB3P1_PIPE_SEL    (1U << 20)      // usb2-only: pipe clock from the ccu's usb2-u2-pipe
-#define kUSB3P1_ACLK_EN     (1U << 17)
-#define kUSB3P1_HCLK_EN     (1U << 16)
-#define kUSB3P1_U2PHY_RSTN  (1U << 4)
-#define kCCU_SERDES_CFG     0x13c0
-#define kCCU_SERDES_RST     0x13c4
-
-#define kCCU_AHB_GATE       0x5c0
-#define kCCU_AHB_KEY        0x010000ffU
-#define kCCU_AHB_USB        (1U << 9)
-#define kCCU_MBUS_GATE      0x5e0
-#define kCCU_MBUS_KEY       0x41055800U
-#define kCCU_MBUS_USB       (3U << 28)
-#define kCCU_MSI_LITE2      0x5a4
-#define kCCU_MSI_LITE2_RST  (3U << 16)
-#define kCCU_USB_REF        0x1340
-#define kCCU_USB2_U2_REF    0x1348
-#define kCCU_USB2_SUSPEND   0x1350
-#define kCCU_USB2_MF        0x1354
-#define kCCU_USB2_RST       0x135c
-#define kCCU_USB2_U2_PIPE   0x1364
-#define kCCU_CLK_ON         (1U << 31)
-
-#define kPPU_PWPR           0x000
-#define kPPU_PWSR           0x008
-#define kPPU_ON             0x8U
-
-#define kU2PHY_PHYCTL       0x10
-#define kU2PHY_SIDDQ        (1U << 3)
-#define kU2PHY_VBUSVLDEXT   (1U << 5)
-#define kU2PHY_OTGDISABLE   (1U << 10)
-#define kU2PHY_PHYTUNE      0x18
 
 #define kDWC3_GCTL          0xc110
 #define kDWC3_GCTL_PRTCAP(v)    (((v) >> 12) & 3)   // port compat direction, 1 = host
@@ -353,163 +351,6 @@ RavynXHCIPort::probe(IOService *provider, SInt32 *score)
 #define kDWC3_USB31_ID      0x3331                  // GSNPSID[31:16] of a DWC_usb31 core
 #define kDWC3_GUSB2PHYCFG   0xc200
 #define kDWC3_GUSB3PIPECTL  0xc2c0
-#define kDWC3_DCTL          0xc704
-#define kDWC3_DCTL_CSFTRST  (1U << 30)
-
-volatile UInt32 *RavynXHCIPort::mapSoC(UInt64 phys, UInt64 len, int idx)
-{
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, len, kIODirectionInOut);
-
-    if (!md) return NULL;
-    fSoCMaps[idx] = md->map(kIOMapAnywhere | kIOMapInhibitCache);
-    md->release();
-    if (!fSoCMaps[idx]) return NULL;
-    return (volatile UInt32 *)fSoCMaps[idx]->getVirtualAddress();
-}
-
-// power domain, clocks, reset, vbus and the usb2 phy, then dwc3 in host mode. the
-// combo phy (superspeed) stays off, so devices link at high speed on the usb2 port
-bool RavynXHCIPort::startA733(IOService *provider)
-{
-    volatile UInt32 *ccu = mapSoC(kA733CCUPhys, 0x2000, 0);
-    volatile UInt32 *pck = mapSoC(kA733PCKPhys, 0xb000, 1);
-    volatile UInt32 *rpio = mapSoC(kA733RPIOPhys, 0x1000, 2);
-    volatile UInt32 *u2 = mapSoC(kA733U2PHYPhys, 0x1000, 3);
-    volatile UInt32 *rccu = mapSoC(kA733RCCUPhys, 0x1000, 4);
-
-    if (!ccu || !pck || !rpio || !u2 || !rccu) {
-        XHCI_Log("a733: cannot map the soc blocks");
-        return false;
-    }
-    XHCI_Log("a733: before pcie ppu %08x usb2 ppu %08x ahb=%08x mbus=%08x mf=%08x rst=%08x pl8 cfg=%08x dat=%08x",
-            pck[((kPCK_PCIE << 12) + kPPU_PWSR) / 4], pck[((kPCK_USB2 << 12) + kPPU_PWSR) / 4],
-            ccu[kCCU_AHB_GATE / 4], ccu[kCCU_MBUS_GATE / 4],
-            ccu[kCCU_USB2_MF / 4], ccu[kCCU_USB2_RST / 4], rpio[1], rpio[4]);
-
-    XHCI_Log("a733: r-ccu vdd gating %08x", rccu[kRCCU_VDD_GATING / 4]);
-    rccu[kRCCU_VDD_GATING / 4] = rccu[kRCCU_VDD_GATING / 4] & ~((1U << 3) | (1U << 8));
-
-    // usb0-vbus is PL8, an output driven high
-    rpio[1] = (rpio[1] & ~0xfU) | 0x1U;
-    rpio[4] |= (1U << 8);
-    fVbusOnAt = mach_absolute_time();
-
-    for (int d = kPCK_PCIE; d <= kPCK_USB2; d++) {
-        volatile UInt32 *ppu = pck + ((d << 12) / 4);
-
-        if ((ppu[kPPU_PWSR / 4] & 0xf) != kPPU_ON) {
-            ppu[0x170 / 4] = 0x1f1f1f;
-            ppu[0x174 / 4] = 0x1f1f;
-            ppu[0xc00 / 4] = 0x8080808;
-            ppu[0xc04 / 4] = 0x808;
-            ppu[0xc10 / 4] = 0x8;
-            ppu[kPPU_PWPR / 4] = (ppu[kPPU_PWPR / 4] & ~0xfU) | kPPU_ON;
-            for (int i = 0; i < 100 && (ppu[kPPU_PWSR / 4] & 0xf) != kPPU_ON; i++) {
-                IODelay(10);
-            }
-        }
-        if ((ppu[kPPU_PWSR / 4] & 0xf) != kPPU_ON) {
-            XHCI_Log("a733: power domain %d stays off, status %08x", d, ppu[kPPU_PWSR / 4]);
-            return false;
-        }
-    }
-
-    // the controller's bus path: msi-lite2 resets, the usb ahb and mbus gates, then its clocks
-    ccu[kCCU_MSI_LITE2 / 4] = ccu[kCCU_MSI_LITE2 / 4] | kCCU_MSI_LITE2_RST;
-    ccu[kCCU_AHB_GATE / 4] = ccu[kCCU_AHB_GATE / 4] | kCCU_AHB_KEY | kCCU_AHB_USB;
-    ccu[kCCU_MBUS_GATE / 4] = ccu[kCCU_MBUS_GATE / 4] | kCCU_MBUS_KEY | kCCU_MBUS_USB;
-    ccu[kCCU_USB_REF / 4] = kCCU_CLK_ON;
-    ccu[kCCU_USB2_U2_REF / 4] = kCCU_CLK_ON;
-    ccu[kCCU_USB2_SUSPEND / 4] = kCCU_CLK_ON | (1U << 24);
-    ccu[kCCU_USB2_MF / 4] = kCCU_CLK_ON;
-    IODelay(10);
-    ccu[kCCU_USB2_RST / 4] = ccu[kCCU_USB2_RST / 4] | (1U << 16);
-
-    // serdes cfg clock (pll-peri0-600m / 6) and reset, then the controller's gates in its top block
-    ccu[kCCU_SERDES_CFG / 4] = kCCU_CLK_ON | (1U << 24) | 5;
-    IODelay(10);
-    ccu[kCCU_SERDES_RST / 4] = ccu[kCCU_SERDES_RST / 4] | (1U << 16);
-    IODelay(100);
-    volatile UInt32 *hsi = mapSoC(kA733SerdesPhys, 0x1000, 5);
-    if (!hsi) {
-        XHCI_Log("a733: cannot map the serdes top");
-        return false;
-    }
-    // no combo phy: the controller's pipe clock comes from pll-peri0-480m / 4
-    ccu[kCCU_USB2_U2_PIPE / 4] = kCCU_CLK_ON | (1U << 24) | 3;
-    IODelay(10);
-    // the usb2 phy stays in reset until it is powered up below
-    hsi[kSUBSYS_USB3P1_BGR / 4] = (hsi[kSUBSYS_USB3P1_BGR / 4] & ~kUSB3P1_U2PHY_RSTN) | kUSB3P1_ACLK_EN |
-                                  kUSB3P1_HCLK_EN | kUSB3P1_PIPE_SEL;
-    IODelay(100);
-    XHCI_Log("a733: serdes clk %08x rst %08x, usb3p1 bgr %08x", ccu[kCCU_SERDES_CFG / 4],
-            ccu[kCCU_SERDES_RST / 4], hsi[kSUBSYS_USB3P1_BGR / 4]);
-
-    fBARDesc = IOMemoryDescriptor::withPhysicalAddress(kA733DWC3Phys, kA733DWC3Len, kIODirectionInOut);
-    fBARMap = fBARDesc ? fBARDesc->map(kIOMapAnywhere | kIOMapInhibitCache) : NULL;
-    if (!fBARMap) {
-        XHCI_Log("a733: cannot map dwc3");
-        return false;
-    }
-    volatile UInt32 *dwc = (volatile UInt32 *)fBARMap->getVirtualAddress();
-    // a host left running across a reset keeps walking its rings in memory this kernel now owns
-    {
-        UInt32 capLen = dwc[0] & 0xff;
-
-        if (capLen >= 0x20 && capLen < 0x100) {
-            volatile UInt32 *op = (volatile UInt32 *)((volatile UInt8 *)dwc + capLen);
-
-            if (op[XHCI_USBCMD / 4] & XHCI_USBCMD_RS) {
-                op[XHCI_USBCMD / 4] = op[XHCI_USBCMD / 4] & ~(XHCI_USBCMD_RS | XHCI_USBCMD_INTE);
-                for (int i = 0; i < 2000 && !(op[XHCI_USBSTS / 4] & XHCI_USBSTS_HCH); i++) {
-                    IODelay(10);
-                }
-                XHCI_Log("a733: host found running, halted (USBSTS %08x)", op[XHCI_USBSTS / 4]);
-            }
-        }
-    }
-    XHCI_Log("a733: msi-lite %08x %08x %08x ref %08x %08x suspend %08x mf %08x rst %08x GSNPSID=%08x",
-            ccu[0x594 / 4], ccu[0x59c / 4], ccu[kCCU_MSI_LITE2 / 4], ccu[kCCU_USB_REF / 4],
-            ccu[kCCU_USB2_U2_REF / 4], ccu[kCCU_USB2_SUSPEND / 4], ccu[kCCU_USB2_MF / 4],
-            ccu[kCCU_USB2_RST / 4], dwc[0xc120 / 4]);
-    if (dwc[0xc120 / 4] == 0) {
-        XHCI_Log("a733: dwc3 does not answer, leaving it alone");
-        return false;
-    }
-
-    u2[kU2PHY_PHYCTL / 4] = (u2[kU2PHY_PHYCTL / 4] & ~kU2PHY_SIDDQ) | kU2PHY_OTGDISABLE | kU2PHY_VBUSVLDEXT;
-    u2[kU2PHY_PHYTUNE / 4] = 0x143338d6;
-    IOSleep(1);
-    hsi[kSUBSYS_USB3P1_BGR / 4] = hsi[kSUBSYS_USB3P1_BGR / 4] | kUSB3P1_U2PHY_RSTN;
-    IOSleep(10);
-
-    // linux's values: utmi 8-bit and no phy suspend on either port
-    dwc[kDWC3_GUSB2PHYCFG / 4] = 0x02102400;
-    dwc[kDWC3_GUSB3PIPECTL / 4] = 0x01001102;
-    IOSleep(10);
-
-    // core soft reset through DCTL, then the host role
-    XHCI_Log("a733: u2 pipe clk %08x, u2phy iscr %08x phyctl %08x tune %08x",
-            ccu[kCCU_USB2_U2_PIPE / 4], u2[0], u2[kU2PHY_PHYCTL / 4], u2[kU2PHY_PHYTUNE / 4]);
-    dwc[kDWC3_DCTL / 4] = dwc[kDWC3_DCTL / 4] | kDWC3_DCTL_CSFTRST;
-    for (int i = 0; i < 100 && (dwc[kDWC3_DCTL / 4] & kDWC3_DCTL_CSFTRST); i++) {
-        IOSleep(1);
-    }
-    if (dwc[kDWC3_DCTL / 4] & kDWC3_DCTL_CSFTRST) {
-        // the core leaves reset only once the usb2 phy's utmi clock runs
-        XHCI_Log("a733: soft reset stuck, no utmi clock (DCTL %08x GSTS %08x iscr %08x)",
-                dwc[kDWC3_DCTL / 4], dwc[0xc118 / 4], u2[0]);
-        return false;
-    }
-    IOSleep(10);
-    dwc[kDWC3_GCTL / 4] = 0x30c11005;
-    IOSleep(10);
-
-    XHCI_Log("a733: u2phy=%08x GCTL=%08x GUSB2PHYCFG=%08x GUSB3PIPECTL=%08x DCTL=%08x GSTS=%08x LTSSM=%08x",
-            u2[kU2PHY_PHYCTL / 4], dwc[kDWC3_GCTL / 4], dwc[kDWC3_GUSB2PHYCFG / 4],
-            dwc[kDWC3_GUSB3PIPECTL / 4], dwc[kDWC3_DCTL / 4], dwc[0xc118 / 4], dwc[0xc164 / 4]);
-    return true;
-}
 
 #define kInterruptControllerWaitNS (5ULL * 1000 * 1000 * 1000)
 
@@ -571,6 +412,171 @@ bool RavynXHCIPort::startDWC3(IOService *provider)
     else
         fPlatformInterrupt = true;
     return true;
+}
+
+// allwinner a733 usb3.1 drd (dwc3) as a usb2-only host. register facts: A733 user manual v1.00
+// (UM) and the arm pck-600 trm r0p4 (PPU registers). dwc3 global bits: FreeBSD dwc3.h (BSD-2).
+// order: power domain, serdes subsystem reset and config clock, the controller's ccu clocks and
+// reset, the subsystem's bus clocks and pipe clock select, usb2 phy power-up, phy reset release,
+// then a dwc3 core soft reset into host mode. reset before gate follows UM 4.1.4.4
+#define kA733DRDPhys        0x06A00000ULL   // UM 18.4.4.1 USB3P1_DRD, xhci at +0, dwc3 globals at +0xc100
+#define kA733DRDLen         0x00100000ULL
+#define kA733U2PHYPhys      0x06B00000ULL   // UM 18.4.5, usb2 phy application registers
+#define kA733SubsysPhys     0x06C00000ULL   // UM 18.2.5 SERDES_SUBSYS_APP
+#define kA733CCUPhys        0x02002000ULL
+#define kA733PPUPhys        0x07060000ULL   // UM memory map, one pck-600 ppu per 4 KB
+// the dwc3 node's power-domains cell in the board's device tree is 8
+#define kA733PPUDomain      8
+#define kPPU_PWPR           0x000           // pck-600 trm table 3-1
+#define kPPU_PWSR           0x008
+#define kPPU_ON             0x8u            // read back on the board for powered domains
+// ccu, UM 4.1.6.199-209 and 4.1.6.82/83
+#define kCCU_AHB_MAT        0x05c0
+#define kAHB_SERDES         (1u << 8)
+#define kCCU_MBUS_MAT       0x05e0
+#define kMBUS_SERDES        (1u << 28)
+#define kCCU_USB2_U2_REF    0x1348          // 31 gate, 26:24 src 0 = 24 MHz
+#define kCCU_USB2_SUSPEND   0x1350          // 31 gate, 24 src 1 = 24 MHz
+#define kCCU_USB2_MF        0x1354          // 31 gate, 26:24 src 0 = 24 MHz
+#define kCCU_USB2_BGR       0x135c          // 16 reset, 1 = deassert
+#define kCCU_USB2_U2_PIPE   0x1364          // 31 gate, 26:24 src 0 = 24 MHz
+#define kCCU_SERDES_CFG     0x13c0          // 31 gate, 26:24 src 0 = 24 MHz
+#define kCCU_SERDES_BGR     0x13c4          // 16 reset, 1 = deassert
+#define kCCU_GATE           (1u << 31)
+#define kCCU_RST            (1u << 16)
+// SUBSYS_USB3P1_BGR, UM 18.2.6.2
+#define kSUBSYS_USB3P1_BGR  0x0008
+#define kUSB3P1_PIPE_CCU    (1u << 20)      // pipe clock from the ccu, the usb2-only case
+#define kUSB3P1_ACLK_EN     (1u << 17)
+#define kUSB3P1_HCLK_EN     (1u << 16)
+#define kUSB3P1_U2PHY_RSTN  (1u << 4)
+// U2P0_PHYCTL, UM 18.4.5.2 (default 0x0002_2418)
+#define kU2PHY_PHYCTL       0x10
+#define kU2PHY_OTGDISABLE   (1u << 10)
+#define kU2PHY_VBUSVLDEXT   (1u << 5)
+#define kU2PHY_VBUSVLDSEL   (1u << 4)
+#define kU2PHY_SIDDQ        (1u << 3)
+// dwc3 globals, FreeBSD dwc3.h
+#define kDWC3_GCTL_CORESOFTRESET (1u << 11)
+#define kDWC3_GCTL_PRTCAPDIR_MASK (3u << 12)
+#define kDWC3_GCTL_PRTCAP_HOST (1u << 12)
+#define kDWC3_GUSB2PHYCFG_SUSPHY (1u << 6)
+#define kDWC3_GUSB2PHYCFG_ENBLSLPM (1u << 8)
+#define kDWC3_GUSB3PIPECTL_SUSPHY (1u << 17)
+
+static IOMemoryMap *
+a733Map(UInt64 phys, UInt64 len)
+{
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
+    if (!mem) return NULL;
+    IOMemoryMap *map = mem->map(kIOMapInhibitCache);
+    mem->release();
+    return map;
+}
+
+#define A733_RD(b, o)       (((volatile UInt32 *)(b))[(o) / 4])
+#define A733_WR(b, o, v)    (((volatile UInt32 *)(b))[(o) / 4] = (v))
+
+bool RavynXHCIPort::startA733(IOService *provider)
+{
+    IOMemoryMap *ccuMap = a733Map(kA733CCUPhys, 0x2000);
+    IOMemoryMap *ppuMap = a733Map(kA733PPUPhys + kA733PPUDomain * 0x1000, 0x1000);
+    IOMemoryMap *subMap = a733Map(kA733SubsysPhys, 0x1000);
+    IOMemoryMap *phyMap = a733Map(kA733U2PHYPhys, 0x1000);
+    bool ok = false;
+
+    if (!ccuMap || !ppuMap || !subMap || !phyMap) {
+        XHCI_Log("a733: cannot map the ccu, ppu, subsystem or phy");
+        goto out;
+    }
+    {
+    volatile UInt8 *ccu = (volatile UInt8 *)ccuMap->getVirtualAddress();
+    volatile UInt8 *ppu = (volatile UInt8 *)ppuMap->getVirtualAddress();
+    volatile UInt8 *sub = (volatile UInt8 *)subMap->getVirtualAddress();
+    volatile UInt8 *phy = (volatile UInt8 *)phyMap->getVirtualAddress();
+
+    XHCI_Log("a733: before: ppu%u %08x/%08x ahb %08x mbus %08x serdes %08x/%08x usb2 bgr %08x subsys %08x phyctl %08x",
+             kA733PPUDomain, A733_RD(ppu, kPPU_PWPR), A733_RD(ppu, kPPU_PWSR), A733_RD(ccu, kCCU_AHB_MAT),
+             A733_RD(ccu, kCCU_MBUS_MAT), A733_RD(ccu, kCCU_SERDES_CFG), A733_RD(ccu, kCCU_SERDES_BGR),
+             A733_RD(ccu, kCCU_USB2_BGR), A733_RD(sub, kSUBSYS_USB3P1_BGR), A733_RD(phy, kU2PHY_PHYCTL));
+
+    if ((A733_RD(ppu, kPPU_PWSR) & 0xf) != kPPU_ON) {
+        A733_WR(ppu, kPPU_PWPR, (A733_RD(ppu, kPPU_PWPR) & ~0xfu) | kPPU_ON);
+        for (int i = 0; i < 1000 && (A733_RD(ppu, kPPU_PWSR) & 0xf) != kPPU_ON; i++) IODelay(10);
+        if ((A733_RD(ppu, kPPU_PWSR) & 0xf) != kPPU_ON) {
+            XHCI_Log("a733: power domain %u stays off (%08x)", kA733PPUDomain, A733_RD(ppu, kPPU_PWSR));
+            goto out;
+        }
+    }
+    if ((A733_RD(ccu, kCCU_AHB_MAT) & kAHB_SERDES) == 0 || (A733_RD(ccu, kCCU_MBUS_MAT) & kMBUS_SERDES) == 0) {
+        XHCI_Log("a733: serdes ahb or mbus gate is off, not touching the controller");
+        goto out;
+    }
+
+    // serdes subsystem: reset released, then its config clock (UM 4.1.4.4: reset first, then the gate)
+    A733_WR(ccu, kCCU_SERDES_BGR, A733_RD(ccu, kCCU_SERDES_BGR) | kCCU_RST);
+    A733_WR(ccu, kCCU_SERDES_CFG, kCCU_GATE);
+    // the controller's clocks from 24 MHz, then its reset
+    A733_WR(ccu, kCCU_USB2_U2_REF, kCCU_GATE);
+    A733_WR(ccu, kCCU_USB2_SUSPEND, kCCU_GATE | (1u << 24));
+    A733_WR(ccu, kCCU_USB2_MF, kCCU_GATE);
+    A733_WR(ccu, kCCU_USB2_U2_PIPE, kCCU_GATE);
+    A733_WR(ccu, kCCU_USB2_BGR, A733_RD(ccu, kCCU_USB2_BGR) | kCCU_RST);
+    IODelay(10);
+
+    // subsystem bus clocks with the pipe clock from the ccu, the phy still in reset
+    A733_WR(sub, kSUBSYS_USB3P1_BGR, (A733_RD(sub, kSUBSYS_USB3P1_BGR) & ~((1u << 21) | kUSB3P1_U2PHY_RSTN)) |
+            kUSB3P1_PIPE_CCU | kUSB3P1_ACLK_EN | kUSB3P1_HCLK_EN);
+    IODelay(10);
+
+    // usb2 phy: host, vbus valid from the external comparator source, powered up, then out of reset
+    UInt32 ctl = A733_RD(phy, kU2PHY_PHYCTL);
+    ctl |= kU2PHY_OTGDISABLE | kU2PHY_VBUSVLDEXT | kU2PHY_VBUSVLDSEL;
+    ctl &= ~kU2PHY_SIDDQ;
+    A733_WR(phy, kU2PHY_PHYCTL, ctl);
+    IODelay(100);
+    A733_WR(sub, kSUBSYS_USB3P1_BGR, A733_RD(sub, kSUBSYS_USB3P1_BGR) | kUSB3P1_U2PHY_RSTN);
+    IODelay(1000);
+
+    XHCI_Log("a733: after: serdes %08x/%08x usb2 bgr %08x u2ref %08x pipe %08x subsys %08x phyctl %08x",
+             A733_RD(ccu, kCCU_SERDES_CFG), A733_RD(ccu, kCCU_SERDES_BGR), A733_RD(ccu, kCCU_USB2_BGR),
+             A733_RD(ccu, kCCU_USB2_U2_REF), A733_RD(ccu, kCCU_USB2_U2_PIPE), A733_RD(sub, kSUBSYS_USB3P1_BGR),
+             A733_RD(phy, kU2PHY_PHYCTL));
+    }
+
+    fBARMap = a733Map(kA733DRDPhys, kA733DRDLen);
+    if (!fBARMap) {
+        XHCI_Log("a733: cannot map the controller");
+        goto out;
+    }
+    {
+    volatile UInt32 *dwc = (volatile UInt32 *)fBARMap->getVirtualAddress();
+    UInt32 id = dwc[kDWC3_GSNPSID / 4];
+    XHCI_Log("a733: GSNPSID=%08x GCTL=%08x GUSB2PHYCFG=%08x GUSB3PIPECTL=%08x", id, dwc[kDWC3_GCTL / 4],
+             dwc[kDWC3_GUSB2PHYCFG / 4], dwc[kDWC3_GUSB3PIPECTL / 4]);
+    if ((id >> 16) != kDWC3_USB31_ID) {
+        XHCI_Log("a733: no usb31 core answering");
+        goto out;
+    }
+    // core soft reset into host mode, the phys kept out of suspend
+    dwc[kDWC3_GCTL / 4] |= kDWC3_GCTL_CORESOFTRESET;
+    IODelay(100);
+    dwc[kDWC3_GUSB2PHYCFG / 4] &= ~(kDWC3_GUSB2PHYCFG_SUSPHY | kDWC3_GUSB2PHYCFG_ENBLSLPM);
+    dwc[kDWC3_GUSB3PIPECTL / 4] &= ~kDWC3_GUSB3PIPECTL_SUSPHY;
+    dwc[kDWC3_GCTL / 4] = (dwc[kDWC3_GCTL / 4] & ~(kDWC3_GCTL_PRTCAPDIR_MASK | kDWC3_GCTL_CORESOFTRESET)) |
+                          kDWC3_GCTL_PRTCAP_HOST;
+    IODelay(1000);
+    XHCI_Log("a733: host mode: GCTL=%08x GUSB2PHYCFG=%08x GUSB3PIPECTL=%08x", dwc[kDWC3_GCTL / 4],
+             dwc[kDWC3_GUSB2PHYCFG / 4], dwc[kDWC3_GUSB3PIPECTL / 4]);
+    }
+    XHCI_Log("a733: polled (the dwc3 child node's interrupt is not published)");
+    ok = true;
+out:
+    OSSafeReleaseNULL(ccuMap);
+    OSSafeReleaseNULL(ppuMap);
+    OSSafeReleaseNULL(subMap);
+    OSSafeReleaseNULL(phyMap);
+    return ok;
 }
 
 // tegra x1: PDTegraXUSB has powered the host, set up the pads and started the falcon, its
@@ -654,6 +660,7 @@ bool RavynXHCIPort::start(IOService *provider)
     fInterruptsEnabled = false;
     fPlatformInterrupt = false;
     fEventWaitLock = NULL;
+    fDeliverLock = NULL;
     fMSCLock = NULL;
     fMSCDMA = NULL;
     fEventWaitChannel = 0;
@@ -673,10 +680,10 @@ bool RavynXHCIPort::start(IOService *provider)
         if (!fBARMap) mapBARFromConfig(fPCI, &fBARDesc, &fBARMap);
     } else if (isCompatible(provider, kDWC3Compatible)) {
         if (!startDWC3(provider)) return false;
+    } else if (isCompatible(provider, kA733DWC3Compatible)) {
+        if (!startA733(provider)) return false;
     } else if (strcmp(provider->getName(), kTegraXHCIName) == 0) {
         if (!startTegra(provider)) return false;
-    } else if (!startA733(provider)) {
-        return false;
     }
     if (!fBARMap) {
         XHCI_Log("Failed to map BAR0!");
@@ -757,6 +764,7 @@ bool RavynXHCIPort::start(IOService *provider)
     // an msi vector when the pci nub offers one (sources after intx at 0, as in IOVirtIOGPU), else intx.
     // waiters poll serviceEventRing() anyway, so a failure just leaves fInterruptsEnabled false
     fEventWaitLock = IOLockAlloc();
+    fDeliverLock = IORecursiveLockAlloc();
     fMSCLock = IOLockAlloc();
     fBOTCBWMem = fBOTCSWMem = fBOTDataMem = NULL;
     fBOTCommands = fBOTBytes = 0;
@@ -798,7 +806,6 @@ bool RavynXHCIPort::start(IOService *provider)
 
     bzero(fMSC, sizeof(fMSC));
     bzero(fDiskNubs, sizeof(fDiskNubs));
-    bzero(fIntrIn, sizeof(fIntrIn));
     bzero(fBulk, sizeof(fBulk));
     bzero(fSlots, sizeof(fSlots));
     bzero(fSlotRootPort, sizeof(fSlotRootPort));
@@ -841,7 +848,7 @@ void RavynXHCIPort::stop(IOService *provider)
     super::stop(provider);
 }
 
-// run/stop off, wait for halted, then a host controller reset, and on the a733 vbus goes off too
+// run/stop off, wait for halted, then a host controller reset
 void RavynXHCIPort::quiesce(const char *why)
 {
     UInt32 sts = 0;
@@ -861,11 +868,6 @@ void RavynXHCIPort::quiesce(const char *why)
         }
         dbcResetEnd(dbc);
         sts = opRead32(XHCI_USBSTS);
-    }
-    if (!fPCI && fSoCMaps[2]) {
-        volatile UInt32 *rpio = (volatile UInt32 *)fSoCMaps[2]->getVirtualAddress();
-
-        rpio[4] &= ~(1U << 8);
     }
     IOLog("RavynXHCIPort: quiesced for %s, USBCMD=%08x USBSTS=%08x\n", why,
           fOpRegs ? opRead32(XHCI_USBCMD) : 0, sts);
@@ -894,25 +896,14 @@ void RavynXHCIPort::free()
     for (int i = 0; i < 16; i++) {
         if (fDiskNubs[i]) { fDiskNubs[i]->release(); fDiskNubs[i] = NULL; }
     }
-    for (int slot = 0; slot < 64; slot++) {
-        for (int ep = 0; ep < 16; ep++) {
-            if (fIntrIn[slot][ep].reportMem) {
-                fIntrIn[slot][ep].reportMem->release();
-                fIntrIn[slot][ep].reportMem = NULL;
-            }
-            OSSafeReleaseNULL(fIntrIn[slot][ep].ringMem);
-            if (fIntrIn[slot][ep].lock) {
-                IOLockFree(fIntrIn[slot][ep].lock);
-                fIntrIn[slot][ep].lock = NULL;
-            }
-        }
+    for (int slot = 0; slot < 64; slot++)
         OSSafeReleaseNULL(fUSBDeviceNubs[slot]);
-    }
     if (fWorkLoop && fInterruptSource)
         fWorkLoop->removeEventSource(fInterruptSource);
     if (fInterruptSource) { fInterruptSource->release(); fInterruptSource = NULL; }
     if (fWorkLoop) { fWorkLoop->release(); fWorkLoop = NULL; }
     if (fEventWaitLock) { IOLockFree(fEventWaitLock); fEventWaitLock = NULL; }
+    if (fDeliverLock) { IORecursiveLockFree(fDeliverLock); fDeliverLock = NULL; }
     if (fMSCLock) { IOLockFree(fMSCLock); fMSCLock = NULL; }
     OSSafeReleaseNULL(fBOTCBWMem);
     OSSafeReleaseNULL(fBOTCSWMem);
@@ -924,9 +915,6 @@ void RavynXHCIPort::free()
     if (fEventLock) { IOLockFree(fEventLock); fEventLock = NULL; }
     if (fBARMap) { fBARMap->release(); fBARMap = NULL; }
     if (fBARDesc) { fBARDesc->release(); fBARDesc = NULL; }
-    for (int i = 0; i < 6; i++) {
-        if (fSoCMaps[i]) { fSoCMaps[i]->release(); fSoCMaps[i] = NULL; }
-    }
     if (fProvider) { fProvider->release(); fProvider = NULL; }
     super::free();
 }
@@ -1648,16 +1636,6 @@ void RavynXHCIPort::disconnectUSBDevices(UInt32 rootPort, UInt32 route, UInt32 m
             disk->terminate(kIOServiceRequired);
             disk->release();
         }
-        for (UInt32 ep = 1; ep < 16; ++ep) {
-            InterruptInEndpoint &intr = fIntrIn[slot][ep];
-            if (!intr.lock) continue;
-            IOLockLock(intr.lock);
-            if (intr.valid) {
-                matched = true;
-                intr.valid = false; // retain controller-owned DMA until Disable Slot succeeds
-            }
-            IOLockUnlock(intr.lock);
-        }
         if (!matched) continue;
         fHubs[slot].valid = false;
         IOUSBDevice *dev = fUSBDeviceNubs[slot];
@@ -1838,22 +1816,11 @@ void RavynXHCIPort::freeSlotResources(UInt32 slotId)
         deliverBulkCompletions();
         IOLockLock(fEventLock);
         fBulk[slotId][dci] = NULL;
+        waitEndpointIdle(be);
         IOLockUnlock(fEventLock);
         releaseEndpoint(be);
     }
 
-    for (UInt32 ep = 1; ep < 16; ++ep) {
-        InterruptInEndpoint &intr = fIntrIn[slotId][ep];
-        if (intr.lock) IOLockLock(intr.lock);
-        intr.valid = false;
-        intr.tdOutstanding = false;
-        OSSafeReleaseNULL(intr.reportMem);
-        OSSafeReleaseNULL(intr.ringMem);
-        intr.reportVirt = NULL;
-        intr.reportPhys = 0;
-        intr.ring = NULL;
-        if (intr.lock) IOLockUnlock(intr.lock);
-    }
     SlotResources &sr = fSlots[slotId];
     if (sr.deviceCtxMem) { sr.deviceCtxMem->release(); sr.deviceCtxMem = NULL; }
     if (sr.inputCtxMem)  { sr.inputCtxMem->release();  sr.inputCtxMem = NULL; }
@@ -2117,204 +2084,6 @@ bool RavynXHCIPort::configureBulkEndpoints(UInt32 slotId, UInt8 inEp, UInt16 inM
         return false;
     }
     return true;
-}
-
-bool RavynXHCIPort::configureInterruptInEndpoint(UInt32 slotId, UInt8 epNum,
-                                                 UInt16 maxPkt, UInt8 interval)
-{
-    if (!slotId || slotId >= 64 || !epNum || epNum >= 16)
-        return false;
-    SlotResources &sr = fSlots[slotId];
-    if (!sr.inputCtxMem || !sr.deviceCtxMem)
-        return false;
-    InterruptInEndpoint &intr = fIntrIn[slotId][epNum];
-    if (!intr.lock) {
-        IOLock *lock = IOLockAlloc();
-        if (!lock) return false;
-        if (!OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&intr.lock))
-            IOLockFree(lock);
-    }
-    IOLockLock(intr.lock);
-    if (intr.valid) {
-        IOLockUnlock(intr.lock);
-        return true;
-    }
-    UInt16 packet = maxPkt & 0x7ff;
-    UInt32 transactions = 1 + ((maxPkt >> 11) & 3);
-    if (!packet || packet > 1024 || transactions > 3) {
-        IOLockUnlock(intr.lock);
-        return false;
-    }
-    UInt32 reportLen = packet * transactions;
-    if (!intr.ringMem && !allocRing(&intr.ringMem, &intr.ring, kRingTRBs)) {
-        IOLockUnlock(intr.lock);
-        return false;
-    }
-    if (!intr.reportMem) {
-        intr.reportMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut,
-            reportLen < 8 ? 8 : reportLen, fDMAMask);
-    }
-    if (!intr.reportMem || intr.reportMem->getLength() < reportLen) {
-        IOLockUnlock(intr.lock);
-        return false;
-    }
-    intr.enqueue = 0;
-    intr.cycle = 1;
-    bzero((void *)intr.ring, kRingTRBs * sizeof(XHCITRB));
-    intr.ring[kRingTRBs - 1].param = intr.ringMem->getPhysicalAddress();
-    intr.ring[kRingTRBs - 1].control = TRB_SET_TYPE(TRB_TYPE_LINK) | TRB_TC | TRB_CYCLE;
-    dmaFlush(intr.ring, kRingTRBs * sizeof(XHCITRB));
-
-    void *ic = sr.inputCtxMem->getBytesNoCopy();
-    bzero(ic, inputCtxBytes());
-    UInt32 dci = epNum * 2 + 1;
-    inputCtl(ic)->addFlags = (1U << 0) | (1U << dci);
-    *inputSlot(ic) = *deviceSlot(sr.deviceCtxMem->getBytesNoCopy());
-    UInt32 oldEntries = (inputSlot(ic)->dword0 >> SLOT_CTX_ENTRIES_SHIFT) & 0x1f;
-    UInt32 entries = oldEntries > dci ? oldEntries : dci;
-    UInt32 speed = (inputSlot(ic)->dword0 >> SLOT_CTX_SPEED_SHIFT) & 0xf;
-    inputSlot(ic)->dword0 = (inputSlot(ic)->dword0 & ~(0x1fU << SLOT_CTX_ENTRIES_SHIFT)) |
-                           (entries << SLOT_CTX_ENTRIES_SHIFT);
-    UInt8 xhciInterval = pdUSBInterruptInterval(speed, interval);
-    inputEp(ic, dci)->dword0 = (UInt32)xhciInterval << 16;
-    inputEp(ic, dci)->dword1 = EP_CTX_CERR(3) | (EP_TYPE_INTERRUPT_IN << EP_CTX_TYPE_SHIFT) |
-                             ((transactions - 1) << 8) | ((UInt32)packet << EP_CTX_MAXPKT_SHIFT);
-    inputEp(ic, dci)->trDequeuePtr = intr.ringMem->getPhysicalAddress() | 1;
-    inputEp(ic, dci)->avgTrbLen_maxEsitLo = (reportLen << 16) | reportLen;
-    UInt8 cc = 0;
-    UInt32 slotOut = 0;
-    bool ok = doCommand(sr.inputCtxMem->getPhysicalAddress(), 0,
-        TRB_SET_TYPE(TRB_TYPE_CONFIGURE_EP) | TRB_SET_SLOT(slotId), &cc, &slotOut, 1000);
-    if (!ok || cc != TRB_CC_SUCCESS) {
-        XHCI_Log("Configure interrupt EP failed slot=%u ep=%u cc=%u", slotId, epNum, cc);
-        IOLockUnlock(intr.lock);
-        return false;
-    }
-    intr.slotId = slotId;
-    intr.rootPort = fSlotRootPort[slotId];
-    intr.intrEp = epNum;
-    intr.intrMaxPkt = (UInt16)reportLen;
-    intr.reportVirt = (volatile UInt8 *)intr.reportMem->getBytesNoCopy();
-    intr.reportPhys = intr.reportMem->getPhysicalAddress();
-    intr.tdOutstanding = false;
-    intr.loggedPollArm = false;
-    intr.loggedFirstCompletion = false;
-    intr.transactionErrors = 0;
-    IOLockLock(fEventLock);
-    fXferDone[slotId][dci].pending = false;
-    IOLockUnlock(fEventLock);
-    intr.valid = true;
-    XHCI_Log("intr-in: configured slot=%u ep=%u packet=%u interval=%u->%u ring=%016llx",
-        slotId, epNum, packet, interval, xhciInterval,
-        (unsigned long long)intr.ringMem->getPhysicalAddress());
-    IOLockUnlock(intr.lock);
-    return true;
-}
-
-IOReturn RavynXHCIPort::interruptTransfer(UInt32 slotId, UInt8 epNum,
-                                          IOMemoryDescriptor *buffer,
-                                          UInt32 len, UInt32 timeoutMs, UInt32 *done)
-{
-    if (done) *done = 0;
-    if (!slotId || slotId >= 64 || !epNum || epNum >= 16 || !buffer || !len || len > buffer->getLength())
-        return kIOReturnBadArgument;
-    InterruptInEndpoint &intr = fIntrIn[slotId][epNum];
-    if (!intr.lock) return kIOReturnNotReady;
-    IOLockLock(intr.lock);
-    if (!intr.valid || !intr.reportMem) {
-        IOLockUnlock(intr.lock);
-        return kIOReturnNotAttached;
-    }
-    UInt32 dci = epNum * 2 + 1;
-    if (!intr.tdOutstanding) {
-        bzero((void *)intr.reportVirt, intr.intrMaxPkt);
-        dmaFlush(intr.reportVirt, intr.intrMaxPkt);
-        pushTRB(intr.ring, intr.enqueue, intr.cycle, kRingTRBs,
-                intr.reportPhys, intr.intrMaxPkt, TRB_SET_TYPE(TRB_TYPE_NORMAL) | TRB_IOC | TRB_ISP);
-        ringDoorbell(slotId, dci);
-        intr.tdOutstanding = true;
-        if (!intr.loggedPollArm) {
-            XHCI_Log("intr-in: armed slot=%u dci=%u ep=%u report=%016llx",
-                    slotId, dci, epNum, (unsigned long long)intr.reportPhys);
-            intr.loggedPollArm = true;
-        }
-    }
-    UInt8 cc = 0;
-    UInt32 residual = 0;
-    if (!waitTransferEvent(slotId, dci, &cc, timeoutMs, &residual)) {
-        IOLockUnlock(intr.lock);
-        return kIOUSBTransactionTimeout; // TD and DMA storage remain owned until completion/abort
-    }
-    intr.tdOutstanding = false;
-    dmaFlush(intr.reportVirt, intr.intrMaxPkt);
-    UInt32 count = pdUSBTransferredLength(intr.intrMaxPkt, residual);
-    if (!intr.loggedFirstCompletion) {
-        XHCI_Log("intr-in: first completion slot=%u ep=%u cc=%u bytes=%u report=%02x %02x %02x %02x",
-            slotId, epNum, cc, count, intr.reportVirt[0], intr.reportVirt[1], intr.reportVirt[2], intr.reportVirt[3]);
-        intr.loggedFirstCompletion = true;
-    }
-    IOReturn ret = kIOReturnSuccess;
-    if (cc == TRB_CC_TRANSACTION) {
-        // a transaction error halts only the xhc side of the endpoint, so retry
-        // after a soft reset, a stall report would send the device CLEAR_FEATURE, which it can refuse
-        UInt8 cc1 = 0, cc2 = 0;
-        UInt64 deq = intr.ringMem->getPhysicalAddress() + (UInt64)intr.enqueue * sizeof(XHCITRB);
-
-        resetHaltedRing(slotId, dci, deq, intr.cycle, &cc1, &cc2);
-        IOLockLock(fEventLock);
-        fXferDone[slotId][dci].pending = false;
-        IOLockUnlock(fEventLock);
-        // log the 1st, 2nd, 4th, 8th... error
-        intr.transactionErrors++;
-        if ((intr.transactionErrors & (intr.transactionErrors - 1)) == 0)
-            XHCI_Log("intr-in: transaction error %u slot=%u ep=%u, soft reset cc=%u/%u",
-                intr.transactionErrors, slotId, epNum, cc1, cc2);
-        IOLockUnlock(intr.lock);
-        return cc1 == TRB_CC_SUCCESS && cc2 == TRB_CC_SUCCESS ? kIOUSBTransactionTimeout : kIOReturnIOError;
-    }
-    if (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PACKET)
-        ret = cc == TRB_CC_STALL ? kIOUSBPipeStalled : kIOReturnIOError;
-    else if (residual > intr.intrMaxPkt || count > len)
-        ret = kIOReturnOverrun;
-    else if (buffer->writeBytes(0, (void *)intr.reportVirt, count) != count)
-        ret = kIOReturnIOError;
-    else if (done)
-        *done = count;
-    IOLockUnlock(intr.lock);
-    return ret;
-}
-
-IOReturn RavynXHCIPort::abortInterruptEndpoint(UInt32 slotId, UInt8 epNum, bool reset)
-{
-    if (!slotId || slotId >= 64 || !epNum || epNum >= 16)
-        return kIOReturnBadArgument;
-    InterruptInEndpoint &intr = fIntrIn[slotId][epNum];
-    if (!intr.lock) return kIOReturnSuccess;
-    IOLockLock(intr.lock);
-    if (!intr.valid || (!intr.tdOutstanding && !reset)) {
-        IOLockUnlock(intr.lock);
-        return kIOReturnSuccess;
-    }
-    UInt32 dci = epNum * 2 + 1, slotOut = 0;
-    UInt8 cc = 0;
-    bool stopped = doCommand(0, 0, TRB_SET_TYPE(reset ? TRB_TYPE_RESET_EP : TRB_TYPE_STOP_EP) | TRB_SET_SLOT(slotId) |
-        TRB_SET_EP(dci), &cc, &slotOut, 1000) && cc == TRB_CC_SUCCESS;
-    if (stopped) {
-        UInt64 next = intr.ringMem->getPhysicalAddress() + intr.enqueue * sizeof(XHCITRB);
-        stopped = doCommand(next | intr.cycle, 0,
-            TRB_SET_TYPE(TRB_TYPE_SET_TR_DEQUEUE) | TRB_SET_SLOT(slotId) | TRB_SET_EP(dci),
-            &cc, &slotOut, 1000) && cc == TRB_CC_SUCCESS;
-    }
-    if (stopped) {
-        serviceEventRing();
-        IOLockLock(fEventLock);
-        fXferDone[slotId][dci].pending = false;
-        IOLockUnlock(fEventLock);
-        intr.tdOutstanding = false;
-    }
-    IOLockUnlock(intr.lock);
-    return stopped ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 // a normal TRB's length field is 17 bits, so chain TRBs (TRB_CH on all but the last, IOC on the last)
@@ -2827,13 +2596,14 @@ bool RavynXHCIPort::enumerateSlotDevice(UInt32 slotId, UInt32 rootPort0based, UI
     }
     IOFree(cfgBuf, totalLen);
 
+    // only hubs and bulk-only disks are configured here, both in their first configuration
     USBSetupPacket setCfg = { 0x00, USB_REQ_SET_CONFIGURATION, cfgValue, 0, 0 };
-    if (!controlTransfer(slotId, setCfg, NULL, 0, false)) {
-        XHCI_Log("slot %u: SET_CONFIGURATION %u failed", slotId, cfgValue);
-        return false;
-    }
 
     if (devDesc.bDeviceClass == USB_DEV_CLASS_HUB) {
+        if (!controlTransfer(slotId, setCfg, NULL, 0, false)) {
+            XHCI_Log("slot %u: SET_CONFIGURATION %u failed", slotId, cfgValue);
+            return false;
+        }
         if (depth >= 4) {
             XHCI_Log("slot %u: hub nesting too deep (depth=%d), not descending further", slotId, depth);
             return false;
@@ -2933,7 +2703,10 @@ bool RavynXHCIPort::enumerateSlotDevice(UInt32 slotId, UInt32 rootPort0based, UI
         else
             XHCI_Log("slot %u: no bulk-only mass storage interface found; publishing generic USB device", slotId);
 
-        // other device types go to the generic IOUSBController/IOUSBDevice stack for personality matching
+        // other device types go to the generic IOUSBController/IOUSBDevice stack for personality matching.
+        // they stay unconfigured until their driver calls SetConfiguration(): a SET_CONFIGURATION sent
+        // here as well put an AX88179A in its vendor configuration, and the driver's switch to CDC NCM
+        // then made it re-enumerate with that configuration only
         if (!fUSBBus) return false;
 
         // xhci speed ids 1 full, 2 low, 3 high, 4 super (xhci 1.2 table 7-13) to iousb's 0 low .. 3 super
@@ -2963,6 +2736,10 @@ bool RavynXHCIPort::enumerateSlotDevice(UInt32 slotId, UInt32 rootPort0based, UI
     XHCI_Log("slot %u: MSC interface found, bulkIn=ep%u(%u) bulkOut=ep%u(%u)",
             slotId, bulkInEp, bulkInMaxPkt, bulkOutEp, bulkOutMaxPkt);
 
+    if (!controlTransfer(slotId, setCfg, NULL, 0, false)) {
+        XHCI_Log("slot %u: SET_CONFIGURATION %u failed", slotId, cfgValue);
+        return false;
+    }
     if (!configureBulkEndpoints(slotId, bulkInEp, bulkInMaxPkt, bulkOutEp, bulkOutMaxPkt))
         return false;
 
@@ -3408,18 +3185,37 @@ bool RavynXHCIPort::botPortReset(UInt32 mscIndex)
 
 // generic bulk endpoints: one ring per endpoint, transfers queue and complete
 // on the bulk thread, which also polls the event ring when msi is missing
-#define kBulkMaxTRB  0x10000U
-
 bool RavynXHCIPort::openBulkEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16 maxPkt)
 {
+    return openTransferEndpoint(slotId, epNum, in, maxPkt, false, 0);
+}
+
+bool RavynXHCIPort::openInterruptEndpoint(UInt32 slotId, UInt8 epNum, UInt16 maxPkt, UInt8 bInterval)
+{
+    return openTransferEndpoint(slotId, epNum, true, maxPkt, true, bInterval);
+}
+
+bool RavynXHCIPort::openTransferEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16 maxPkt, bool interrupt,
+                                         UInt8 bInterval)
+{
     if (!slotId || slotId >= 64 || !epNum || epNum >= 16)
+        return false;
+    // an interrupt endpoint's wMaxPacketSize carries the transactions per microframe in bits 11-12
+    UInt16 packet = maxPkt & 0x7ff;
+    UInt32 transactions = interrupt ? 1 + ((maxPkt >> 11) & 3) : 1;
+    if (interrupt && (!packet || packet > 1024 || transactions > 3))
         return false;
     SlotResources &sr = fSlots[slotId];
     if (!sr.inputCtxMem || !sr.deviceCtxMem)
         return false;
     UInt32 dci = epNum * 2 + (in ? 1 : 0);
-    if (fBulk[slotId][dci] && fBulk[slotId][dci]->valid)
-        return true;
+    // one open already is kept; one going away with its slot is not replaced here
+    IOLockLock(fEventLock);
+    BulkEndpoint *open = fBulk[slotId][dci];
+    bool openValid = open && open->valid;
+    IOLockUnlock(fEventLock);
+    if (open)
+        return openValid;
 
     BulkEndpoint *be = IONew(BulkEndpoint, 1);
     if (!be) return false;
@@ -3431,7 +3227,8 @@ bool RavynXHCIPort::openBulkEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16
     be->in = in;
     be->slotId = slotId;
     be->dci = dci;
-    be->maxPkt = maxPkt & 0x7ff;
+    be->interrupt = interrupt;
+    be->maxPkt = packet;
     be->cycle = 1;
     be->ring[kRingTRBs - 1].param = be->ringMem->getPhysicalAddress();
     be->ring[kRingTRBs - 1].control = TRB_SET_TYPE(TRB_TYPE_LINK) | TRB_TC | TRB_CYCLE;
@@ -3445,18 +3242,28 @@ bool RavynXHCIPort::openBulkEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16
     if (dci > entries) entries = dci;
     inputSlot(ic)->dword0 = (inputSlot(ic)->dword0 & ~(0x1fU << SLOT_CTX_ENTRIES_SHIFT)) |
                            (entries << SLOT_CTX_ENTRIES_SHIFT);
-    inputEp(ic, dci)->dword1 = EP_CTX_CERR(3) |
-        ((in ? EP_TYPE_BULK_IN : EP_TYPE_BULK_OUT) << EP_CTX_TYPE_SHIFT) |
-        ((UInt32)be->maxPkt << EP_CTX_MAXPKT_SHIFT);
+    if (interrupt) {
+        UInt32 speed = (inputSlot(ic)->dword0 >> SLOT_CTX_SPEED_SHIFT) & 0xf;
+        UInt32 esit = packet * transactions;
+        inputEp(ic, dci)->dword0 = (UInt32)pdUSBInterruptInterval(speed, bInterval) << 16;
+        inputEp(ic, dci)->dword1 = EP_CTX_CERR(3) | (EP_TYPE_INTERRUPT_IN << EP_CTX_TYPE_SHIFT) |
+            ((transactions - 1) << 8) | ((UInt32)packet << EP_CTX_MAXPKT_SHIFT);
+        inputEp(ic, dci)->avgTrbLen_maxEsitLo = (esit << 16) | esit;
+    } else {
+        inputEp(ic, dci)->dword1 = EP_CTX_CERR(3) |
+            ((in ? EP_TYPE_BULK_IN : EP_TYPE_BULK_OUT) << EP_CTX_TYPE_SHIFT) |
+            ((UInt32)packet << EP_CTX_MAXPKT_SHIFT);
+        inputEp(ic, dci)->avgTrbLen_maxEsitLo = 1024;
+    }
     inputEp(ic, dci)->trDequeuePtr = be->ringMem->getPhysicalAddress() | 1;
-    inputEp(ic, dci)->avgTrbLen_maxEsitLo = 1024;
 
     UInt8 cc = 0;
     UInt32 slotOut = 0;
     bool ok = doCommand(sr.inputCtxMem->getPhysicalAddress(), 0,
         TRB_SET_TYPE(TRB_TYPE_CONFIGURE_EP) | TRB_SET_SLOT(slotId), &cc, &slotOut, 1000);
     if (!ok || cc != TRB_CC_SUCCESS) {
-        XHCI_Log("bulk: configure slot=%u ep=%u in=%d failed cc=%u", slotId, epNum, in, cc);
+        XHCI_Log("%s: configure slot=%u ep=%u in=%d failed cc=%u", interrupt ? "intr" : "bulk", slotId, epNum,
+            in, cc);
         be->ringMem->release();
         IODelete(be, BulkEndpoint, 1);
         return false;
@@ -3465,7 +3272,8 @@ bool RavynXHCIPort::openBulkEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16
     IOLockLock(fEventLock);
     fBulk[slotId][dci] = be;
     IOLockUnlock(fEventLock);
-    XHCI_Log("bulk: slot=%u ep=%u in=%d maxPkt=%u ready", slotId, epNum, in, be->maxPkt);
+    XHCI_Log("%s: slot=%u ep=%u in=%d maxPkt=%u ready", interrupt ? "intr" : "bulk", slotId, epNum, in,
+        be->maxPkt);
 
     if (!fBulkThreadStarted) {
         thread_t t;
@@ -3483,42 +3291,67 @@ IOReturn RavynXHCIPort::submitBulk(UInt32 slotId, UInt8 epNum, bool in, IOMemory
 {
     if (!slotId || slotId >= 64 || !epNum || epNum >= 16 || !buffer || !completion)
         return kIOReturnBadArgument;
-    if (!len || len > kBulkMaxTRB || len > buffer->getLength())
+    // len 0 is a zero length packet, OUT only
+    if ((!len && in) || len > kMaxTRBTransferBytes || len > buffer->getLength())
         return kIOReturnBadArgument;
     UInt32 dci = epNum * 2 + (in ? 1 : 0);
 
-    // 64KB aligned so the single trb below never crosses a 64KB boundary
+    // Reserve room for a full last packet from an interrupt IN endpoint. The caller gets at most len.
+    IOLockLock(fEventLock);
+    BulkEndpoint *peek = fBulk[slotId][dci];
+    UInt32 packet = in && peek && peek->valid && peek->interrupt ? peek->maxPkt : 0;
+    IOLockUnlock(fEventLock);
+    UInt32 xfer = packet ? ((len + packet - 1) / packet) * packet : len;
+    if (xfer > kMaxTRBTransferBytes)
+        return kIOReturnBadArgument;
+
+    // aligned to a power of two at least its size, so it can't cross a 64 KiB boundary: a small
+    // interrupt read takes one page, not a 64 KiB aligned run
+    UInt64 align = PAGE_SIZE;
+    while (align < xfer)
+        align <<= 1;
     IOBufferMemoryDescriptor *bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, len, fDMAMask & ~0xFFFFULL);
+        kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, xfer ? xfer : 1, fDMAMask & ~(align - 1));
     if (!bounce) return kIOReturnNoMemory;
     if (!in && buffer->readBytes(0, bounce->getBytesNoCopy(), len) != len) {
         bounce->release();
         return kIOReturnIOError;
     }
-    dmaFlush(bounce->getBytesNoCopy(), len);
+    dmaFlush(bounce->getBytesNoCopy(), xfer);
 
     IOLockLock(fEventLock);
     BulkEndpoint *be = fBulk[slotId][dci];
-    if (!be || !be->valid || be->count == kBulkMaxTDs) {
+    IOReturn rc = kIOReturnSuccess;
+    if (!be || !be->valid || be->isoch || (in && be->interrupt ? be->maxPkt : 0) != packet)
+        rc = kIOReturnNotOpen;
+    else if (be->broken)
+        rc = kIOReturnNotResponding;
+    else if (be->closing || be->count == kBulkMaxTDs)
+        rc = kIOReturnNoResources;
+    if (rc != kIOReturnSuccess) {
         IOLockUnlock(fEventLock);
         bounce->release();
-        return be && be->valid ? kIOReturnNoResources : kIOReturnNotOpen;
+        return rc;
     }
     BulkTD &td = be->td[(be->head + be->count) % kBulkMaxTDs];
     td.completion = *completion;
     td.client = buffer;
     buffer->retain();
     td.bounce = bounce;
-    td.len = len;
+    td.len = xfer;
+    td.want = len;
     td.done = false;
     td.cc = 0;
     td.residual = 0;
     td.trbPhys = be->ringMem->getPhysicalAddress() + (UInt64)be->enqueue * sizeof(XHCITRB);
-    pushTRB(be->ring, be->enqueue, be->cycle, kRingTRBs, bounce->getPhysicalAddress(), len,
+    pushTRB(be->ring, be->enqueue, be->cycle, kRingTRBs, bounce->getPhysicalAddress(), xfer,
             TRB_SET_TYPE(TRB_TYPE_NORMAL) | TRB_IOC | (in ? TRB_ISP : 0));
     be->count++;
+    // an abort in progress rings it after its Set TR Dequeue, the stopped ring must not restart before;
+    // under the lock, so an abort that starts now can't have its Stop Endpoint overtaken by this doorbell
+    if (!be->busy)
+        ringDoorbell(slotId, dci);
     IOLockUnlock(fEventLock);
-    ringDoorbell(slotId, dci);
     return kIOReturnSuccess;
 }
 
@@ -3561,6 +3394,7 @@ bool RavynXHCIPort::recordBulkEvent(UInt32 slot, UInt32 dci, UInt64 param, UInt3
 
 void RavynXHCIPort::deliverBulkCompletions()
 {
+    IORecursiveLockLock(fDeliverLock);
     for (UInt32 slot = 1; slot < 64; slot++) {
         for (UInt32 dci = 2; dci < 32; dci++) {
             IOLockLock(fEventLock);
@@ -3582,12 +3416,22 @@ void RavynXHCIPort::deliverBulkCompletions()
                 be->count--;
                 bool in = be->in;
                 UInt8 epNum = (UInt8)(dci / 2);
+                // errors in a row on this endpoint: the 1st, 2nd, 4th, 8th... are logged
+                bool failed = td.cc != TRB_CC_SUCCESS && td.cc != TRB_CC_SHORT_PACKET && td.cc != kBulkAborted &&
+                    td.cc != TRB_CC_STOPPED && td.cc != TRB_CC_STOPPED_LENGTH;
+                UInt32 errors = failed ? ++be->errors : 0;
+                if (!failed && td.cc != kBulkAborted)
+                    be->errors = 0;
                 IOLockUnlock(fEventLock);
 
                 UInt32 actual = td.residual > td.len ? 0 : td.len - td.residual;
                 IOReturn ret;
                 if (td.cc == TRB_CC_SUCCESS || td.cc == TRB_CC_SHORT_PACKET) {
                     ret = kIOReturnSuccess;
+                    if (actual > td.want) {
+                        actual = td.want;
+                        ret = kIOReturnOverrun;
+                    }
                     if (in && actual) {
                         dmaFlush(td.bounce->getBytesNoCopy(), actual);
                         td.client->writeBytes(0, td.bounce->getBytesNoCopy(), actual);
@@ -3595,21 +3439,25 @@ void RavynXHCIPort::deliverBulkCompletions()
                 } else {
                     actual = 0;
                     // 26 and 27 are the controller's stopped codes, a deliberate stop
-                    ret = (td.cc == kBulkAborted || td.cc == 26 || td.cc == 27) ? kIOReturnAborted :
+                    ret = (td.cc == kBulkAborted || td.cc == TRB_CC_STOPPED || td.cc == TRB_CC_STOPPED_LENGTH) ? kIOReturnAborted :
                           td.cc == TRB_CC_STALL ? kIOUSBPipeStalled : kIOReturnIOError;
                 }
                 td.bounce->release();
                 td.client->release();
-                // a halted ring holds every later transfer, so flush it and let the driver resubmit
-                if (ret != kIOReturnSuccess && ret != kIOReturnAborted) {
-                    XHCI_Log("bulk: slot=%u ep=%u in=%d cc=%u, resetting", slot, epNum, in, td.cc);
+                // a halted ring holds every later transfer, so flush it and let the driver resubmit (an
+                // overrun completed on the controller, its ring runs on)
+                if (ret != kIOReturnSuccess && ret != kIOReturnAborted && ret != kIOReturnOverrun) {
+                    if ((errors & (errors - 1)) == 0)
+                        XHCI_Log("bulk: slot=%u ep=%u in=%d cc=%u, resetting (error %u in a row)", slot, epNum, in,
+                                 td.cc, errors);
                     abortBulk(slot, epNum, in, true);
                 }
                 if (td.completion.action)
-                    (*td.completion.action)(td.completion.target, td.completion.parameter, ret, td.len - actual);
+                    (*td.completion.action)(td.completion.target, td.completion.parameter, ret, td.want - actual);
             }
         }
     }
+    IORecursiveLockUnlock(fDeliverLock);
 }
 
 IOReturn RavynXHCIPort::abortBulk(UInt32 slotId, UInt8 epNum, bool in, bool reset)
@@ -3617,19 +3465,50 @@ IOReturn RavynXHCIPort::abortBulk(UInt32 slotId, UInt8 epNum, bool in, bool rese
     if (!slotId || slotId >= 64 || !epNum || epNum >= 16)
         return kIOReturnBadArgument;
     UInt32 dci = epNum * 2 + (in ? 1 : 0);
+    // busy keeps the endpoint from being freed under us, and its doorbell quiet until the ring is moved
+    IOLockLock(fEventLock);
     BulkEndpoint *be = fBulk[slotId][dci];
-    if (!be || !be->valid)
+    if (!be || !be->valid) {
+        IOLockUnlock(fEventLock);
         return kIOReturnSuccess;
+    }
+    be->busy++;
+    // one at a time: an earlier abort's Set TR Dequeue must not land after ours and rewind the ring
+    while (be->aborting)
+        IOLockSleep(fEventLock, &be->aborting, THREAD_UNINT);
+    be->aborting = true;
+    bool live = be->valid;
+    IOLockUnlock(fEventLock);
 
     UInt8 cc = 0;
     UInt32 slotOut = 0;
     // a halted endpoint refuses stop, a running one refuses reset
-    if (!doCommand(0, 0, TRB_SET_TYPE(reset ? TRB_TYPE_RESET_EP : TRB_TYPE_STOP_EP) |
-                   TRB_SET_SLOT(slotId) | TRB_SET_EP(dci), &cc, &slotOut, 1000) || cc != TRB_CC_SUCCESS)
+    if (live && (!doCommand(0, 0, TRB_SET_TYPE(reset ? TRB_TYPE_RESET_EP : TRB_TYPE_STOP_EP) |
+                   TRB_SET_SLOT(slotId) | TRB_SET_EP(dci), &cc, &slotOut, 1000) || cc != TRB_CC_SUCCESS))
         doCommand(0, 0, TRB_SET_TYPE(reset ? TRB_TYPE_STOP_EP : TRB_TYPE_RESET_EP) |
                   TRB_SET_SLOT(slotId) | TRB_SET_EP(dci), &cc, &slotOut, 1000);
     serviceEventRing();
 
+    // the ring is the controller's while the endpoint runs: if neither command stopped it, its tds and
+    // their bounce buffers stay queued and complete as the controller runs them
+    bool running = false;
+    if (live && fSlots[slotId].deviceCtxMem) {
+        dmaFlushContexts();
+        running = (deviceEp(fSlots[slotId].deviceCtxMem->getBytesNoCopy(), dci)->dword0 & 0x7) == 1;
+    }
+    if (running) {
+        XHCI_Log("abort slot=%u ep=%u in=%d: the endpoint still runs (cc=%u), its transfers stay queued", slotId,
+                 epNum, in, cc);
+        IOLockLock(fEventLock);
+        be->aborting = false;
+        IOLockWakeup(fEventLock, &be->aborting, false);
+        if (--be->busy == 0)
+            IOLockWakeup(fEventLock, &be->busy, false);
+        IOLockUnlock(fEventLock);
+        return kIOReturnNotResponding;
+    }
+
+    // the ring resumes just past the tds aborted here, a td queued after this lands right there
     IOLockLock(fEventLock);
     UInt64 next = be->ringMem->getPhysicalAddress() + (UInt64)be->enqueue * sizeof(XHCITRB);
     UInt8 cycle = be->cycle;
@@ -3644,39 +3523,123 @@ IOReturn RavynXHCIPort::abortBulk(UInt32 slotId, UInt8 epNum, bool in, bool rese
         td.cc = kBulkAborted;
         td.done = true;
     }
+    bool valid = be->valid;
     IOLockUnlock(fEventLock);
-    bool ok = doCommand(next | cycle, 0, TRB_SET_TYPE(TRB_TYPE_SET_TR_DEQUEUE) |
-                        TRB_SET_SLOT(slotId) | TRB_SET_EP(dci), &cc, &slotOut, 1000) && cc == TRB_CC_SUCCESS;
+    bool ok = !valid || (doCommand(next | cycle, 0, TRB_SET_TYPE(TRB_TYPE_SET_TR_DEQUEUE) |
+                         TRB_SET_SLOT(slotId) | TRB_SET_EP(dci), &cc, &slotOut, 1000) && cc == TRB_CC_SUCCESS);
+
+    // a td its client queued meanwhile waits for this doorbell; not if the stopped ring was not moved past
+    // the aborted tds, the doorbell would run them again, into bounce buffers freed by now: the endpoint
+    // then takes nothing until an abort moves its ring, and what was queued meanwhile ends aborted
+    IOLockLock(fEventLock);
+    be->broken = !ok;
+    if (!ok) {
+        XHCI_Log("abort slot=%u ep=%u in=%d: set dequeue failed cc=%u, no transfers until it succeeds", slotId,
+                 epNum, in, cc);
+        for (UInt32 i = 0; i < be->count; i++) {
+            if (be->isoch) {
+                IsocTD &itd = be->itd[(be->head + i) % kIsocMaxTDs];
+                if (!itd.done) itd.aborted = itd.done = true;
+                continue;
+            }
+            BulkTD &td = be->td[(be->head + i) % kBulkMaxTDs];
+            if (!td.done) { td.cc = kBulkAborted; td.done = true; }
+        }
+    }
+    bool kick = false;
+    for (UInt32 i = 0; i < be->count && !kick; i++)
+        kick = be->isoch ? !be->itd[(be->head + i) % kIsocMaxTDs].done : !be->td[(be->head + i) % kBulkMaxTDs].done;
+    kick = kick && ok && be->valid && !be->closing && be->busy == 1;
+    be->aborting = false;
+    IOLockWakeup(fEventLock, &be->aborting, false);
+    if (--be->busy == 0)
+        IOLockWakeup(fEventLock, &be->busy, false);
+    // under the lock, as in submitBulk: no other abort's Stop Endpoint can come between
+    if (kick)
+        ringDoorbell(slotId, dci);
+    IOLockUnlock(fEventLock);
+    // the aborted tds are done: the bulk thread delivers them now, not at its next poll
+    wakeBulkThread();
     return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+void RavynXHCIPort::wakeBulkThread()
+{
+    if (!fEventWaitLock)
+        return;
+    IOLockLock(fEventWaitLock);
+    fEventGeneration++;
+    IOLockWakeup(fEventWaitLock, &fEventWaitChannel, false);
+    IOLockUnlock(fEventWaitLock);
+}
+
+// with fEventLock held: an abort still using the endpoint finishes before it is freed
+void RavynXHCIPort::waitEndpointIdle(BulkEndpoint *be)
+{
+    while (be->busy)
+        IOLockSleep(fEventLock, &be->busy, THREAD_UNINT);
+}
+
+void RavynXHCIPort::bulkSyncDone(volatile UInt32 *result, IOReturn status, UInt32 remaining)
+{
+    IOLockLock(fEventWaitLock);
+    result[0] = (UInt32)status;
+    result[1] = remaining;
+    result[2] = 1;
+    IOLockWakeup(fEventWaitLock, (event_t)result, false);
+    IOLockUnlock(fEventWaitLock);
 }
 
 static void pdBulkSyncDone(void *target, void *parameter, IOReturn status, UInt32 remaining)
 {
-    UInt32 *out = (UInt32 *)parameter;
-    out[0] = (UInt32)status;
-    out[1] = remaining;
-    out[2] = 1;
+    ((RavynXHCIPort *)target)->bulkSyncDone((volatile UInt32 *)parameter, status, remaining);
 }
 
+// the bulk thread delivers the completion and wakes the caller, which sleeps until then; only on that
+// thread itself, or once it has stopped, does the caller drain the event ring
 IOReturn RavynXHCIPort::bulkSync(UInt32 slotId, UInt8 epNum, bool in, IOMemoryDescriptor *buffer,
                                  UInt32 len, UInt32 timeoutMs, UInt32 *done)
 {
     volatile UInt32 result[3] = { 0, 0, 0 };
-    IOUSBCompletion c = { NULL, &pdBulkSyncDone, (void *)result };
+    IOUSBCompletion c = { this, &pdBulkSyncDone, (void *)result };
     if (done) *done = 0;
     IOReturn ret = submitBulk(slotId, epNum, in, buffer, len, &c);
     if (ret != kIOReturnSuccess)
         return ret;
-    for (UInt32 waited = 0; !result[2]; waited++) {
-        serviceEventRing();
-        deliverBulkCompletions();
-        if (result[2]) break;
-        if (timeoutMs && waited == timeoutMs)
+    uint64_t deadline = 0;
+    if (timeoutMs)
+        clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    bool aborted = false;
+    for (;;) {
+        // the bulk thread, or a completion being delivered on another thread, can't wait for the bulk
+        // thread; after the timeout's abort the caller doesn't either, the bulk thread may be stuck
+        bool self = fBulkStop || current_thread() == fBulkThread || IORecursiveLockHaveLock(fDeliverLock);
+        if (self) {
+            serviceEventRing();
+            deliverBulkCompletions();
+        } else if (aborted && IORecursiveLockTryLock(fDeliverLock)) {
+            serviceEventRing();
+            deliverBulkCompletions();
+            IORecursiveLockUnlock(fDeliverLock);
+        }
+        uint64_t until;
+        clock_interval_to_deadline(self ? 1 : 100, kMillisecondScale, &until);
+        if (deadline && !aborted && deadline < until)
+            until = deadline;
+        IOLockLock(fEventWaitLock);
+        if (!result[2])
+            IOLockSleepDeadline(fEventWaitLock, (event_t)result, until, THREAD_UNINT);
+        bool finished = result[2];
+        IOLockUnlock(fEventWaitLock);
+        if (finished)
+            break;
+        if (deadline && !aborted && mach_absolute_time() >= deadline) {
             abortBulk(slotId, epNum, in, false);
-        IOSleep(1);
+            aborted = true;
+        }
     }
     if (done) *done = len - result[1];
-    return (IOReturn)result[0] == kIOReturnAborted && timeoutMs ? kIOUSBTransactionTimeout : (IOReturn)result[0];
+    return (IOReturn)result[0] == kIOReturnAborted && aborted ? kIOUSBTransactionTimeout : (IOReturn)result[0];
 }
 
 void RavynXHCIPort::releaseEndpoint(BulkEndpoint *be)
@@ -3696,7 +3659,8 @@ UInt32 RavynXHCIPort::microframeIndex()
 
 // endpoint context for isochronous (xhci 1.2 6.2.3): no error count, the interval is a power of two
 // in 125 us steps, a full-speed bInterval counts frames of eight of those
-bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16 maxPkt, UInt8 bInterval, UInt8 usbSpeed)
+bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt16 maxPkt, UInt8 bInterval, UInt8 usbSpeed,
+                                      UInt8 epMult, UInt8 maxBurst, UInt16 bytesPerInterval)
 {
     if (!slotId || slotId >= 64 || !epNum || epNum >= 16)
         return false;
@@ -3704,17 +3668,39 @@ bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt1
     if (!sr.inputCtxMem || !sr.deviceCtxMem)
         return false;
     UInt32 dci = epNum * 2 + (in ? 1 : 0);
-    UInt32 size = maxPkt & 0x7ff, mult = (maxPkt >> 11) & 3;
+    UInt32 size = maxPkt & 0x7ff, mult = (maxPkt >> 11) & 3, burst = 0;
+    // the pipe's size already counts a high-speed endpoint's transactions, its mult and burst come apart
+    if (bytesPerInterval && maxPkt) {
+        mult = epMult & 3;
+        burst = usbSpeed == kUSBDeviceSpeedSuper ? maxBurst & 15 : 0;
+        size = usbSpeed == kUSBDeviceSpeedSuper ? maxPkt : maxPkt / (mult + 1);
+        if (size > 1024)
+            size = 1024;
+    }
+    // a high-speed endpoint's extra transactions go in Max Burst Size, Mult is SuperSpeed only (xhci 1.2 6.2.3.4)
+    if (usbSpeed != kUSBDeviceSpeedSuper) {
+        burst = mult;
+        mult = 0;
+    }
 
     // a new alternate setting reopens the pipe, the old ring and its transfers go first
     IOLockLock(fEventLock);
     BulkEndpoint *old = fBulk[slotId][dci];
+    if (old)
+        old->closing = true;
     IOLockUnlock(fEventLock);
     if (old) {
-        abortBulk(slotId, epNum, in, false);
+        if (abortBulk(slotId, epNum, in, false) == kIOReturnNotResponding) {
+            // the controller still runs the old ring: it stays, and so does the old setting
+            IOLockLock(fEventLock);
+            old->closing = false;
+            IOLockUnlock(fEventLock);
+            return false;
+        }
         deliverBulkCompletions();
         IOLockLock(fEventLock);
         fBulk[slotId][dci] = NULL;
+        waitEndpointIdle(old);
         IOLockUnlock(fEventLock);
         releaseEndpoint(old);
     }
@@ -3736,6 +3722,7 @@ bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt1
     be->slotId = slotId;
     be->dci = dci;
     be->maxPkt = size;
+    be->maxBurst = burst;
     be->cycle = 1;
     be->ring[kRingTRBs - 1].param = be->ringMem->getPhysicalAddress();
     be->ring[kRingTRBs - 1].control = TRB_SET_TYPE(TRB_TYPE_LINK) | TRB_TC | TRB_CYCLE;
@@ -3745,7 +3732,9 @@ bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt1
     if (usbSpeed == kUSBDeviceSpeedFull || usbSpeed == kUSBDeviceSpeedLow)
         interval += 3;
     if (interval > 15) interval = 15;
-    UInt32 esit = size * (mult + 1);
+    UInt32 esit = size * (mult + 1) * (burst + 1);
+    if (bytesPerInterval && bytesPerInterval < esit)
+        esit = bytesPerInterval;
 
     void *ic = sr.inputCtxMem->getBytesNoCopy();
     bzero(ic, inputCtxBytes());
@@ -3755,11 +3744,11 @@ bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt1
     if (dci > entries) entries = dci;
     inputSlot(ic)->dword0 = (inputSlot(ic)->dword0 & ~(0x1fU << SLOT_CTX_ENTRIES_SHIFT)) |
                            (entries << SLOT_CTX_ENTRIES_SHIFT);
-    inputEp(ic, dci)->dword0 = (interval << 16) | (mult << 8);
+    inputEp(ic, dci)->dword0 = (interval << 16) | (mult << 8) | ((esit >> 16) << 24);
     inputEp(ic, dci)->dword1 = ((in ? EP_TYPE_ISOCH_IN : EP_TYPE_ISOCH_OUT) << EP_CTX_TYPE_SHIFT) |
-        (size << EP_CTX_MAXPKT_SHIFT);
+        (size << EP_CTX_MAXPKT_SHIFT) | (burst << 8);
     inputEp(ic, dci)->trDequeuePtr = be->ringMem->getPhysicalAddress() | 1;
-    inputEp(ic, dci)->avgTrbLen_maxEsitLo = (esit << 16) | esit;
+    inputEp(ic, dci)->avgTrbLen_maxEsitLo = ((esit & 0xffff) << 16) | (esit & 0xffff);
 
     UInt8 cc = 0;
     UInt32 slotOut = 0;
@@ -3775,7 +3764,8 @@ bool RavynXHCIPort::openIsochEndpoint(UInt32 slotId, UInt8 epNum, bool in, UInt1
     fBulk[slotId][dci] = be;
     OSIncrementAtomic(&fIsochOpen);
     IOLockUnlock(fEventLock);
-    XHCI_Log("isoch: slot=%u ep=%u in=%d maxPkt=%u mult=%u interval=%u ready", slotId, epNum, in, size, mult, interval);
+    XHCI_Log("isoch: slot=%u ep=%u in=%d maxPkt=%u mult=%u burst=%u esit=%u interval=%u ready", slotId, epNum, in, size, mult,
+             burst, esit, interval);
 
     if (!fBulkThreadStarted) {
         thread_t t;
@@ -3800,7 +3790,7 @@ IOReturn RavynXHCIPort::submitIsoch(UInt32 slotId, UInt8 epNum, bool in, IOMemor
     UInt32 dci = epNum * 2 + (in ? 1 : 0), len = 0;
     for (UInt32 f = 0; f < numFrames; f++)
         len += frames[f].frReqCount;
-    if (!len || len > kBulkMaxTRB || len > buffer->getLength())
+    if (!len || len > kMaxTRBTransferBytes || len > buffer->getLength())
         return kIOReturnBadArgument;
 
     IOBufferMemoryDescriptor *bounce = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -3818,10 +3808,11 @@ IOReturn RavynXHCIPort::submitIsoch(UInt32 slotId, UInt8 epNum, bool in, IOMemor
     UInt32 queued = 0;
     for (UInt32 i = 0; be && i < be->count; i++)
         queued += be->itd[(be->head + i) % kIsocMaxTDs].numFrames;
-    if (!be || !be->valid || !be->isoch || be->count == kIsocMaxTDs || queued + numFrames >= kRingTRBs - 1) {
+    if (!be || !be->valid || be->closing || be->broken || !be->isoch || be->count == kIsocMaxTDs ||
+        queued + numFrames >= kRingTRBs - 1) {
         IOLockUnlock(fEventLock);
         bounce->release();
-        return be && be->valid ? kIOReturnNoResources : kIOReturnNotOpen;
+        return !be || !be->valid ? kIOReturnNotOpen : be->broken ? kIOReturnNotResponding : kIOReturnNoResources;
     }
     IsocTD &td = be->itd[(be->head + be->count) % kIsocMaxTDs];
     td.completion = *completion;
@@ -3839,13 +3830,21 @@ IOReturn RavynXHCIPort::submitIsoch(UInt32 slotId, UInt8 epNum, bool in, IOMemor
         frames[f].frActCount = 0;
         frames[f].frStatus = kIOReturnNotReady;
         td.trbPhys[f] = be->ringMem->getPhysicalAddress() + (UInt64)be->enqueue * sizeof(XHCITRB);
+        // the TD's packets in bursts (xhci 1.2 4.11.2.3): burst count less one, and the last burst's packets less one
+        UInt32 packets = be->maxPkt ? (n + be->maxPkt - 1) / be->maxPkt : 1, per = be->maxBurst + 1u;
+        if (!packets)
+            packets = 1;
+        UInt32 tbc = (packets + per - 1) / per - 1, tlbpc = packets % per ? packets % per - 1 : per - 1;
         pushTRB(be->ring, be->enqueue, be->cycle, kRingTRBs, phys, n,
-                TRB_SET_TYPE(TRB_TYPE_ISOCH) | TRB_IOC | TRB_SIA | (in ? TRB_ISP : 0));
+                TRB_SET_TYPE(TRB_TYPE_ISOCH) | TRB_IOC | TRB_SIA | (in ? TRB_ISP : 0) | ((tbc & 3) << 7) | ((tlbpc & 15) << 16));
         phys += n;
     }
     be->count++;
+    // an abort in progress rings it after its Set TR Dequeue, the stopped ring must not restart before;
+    // under the lock, so an abort that starts now can't have its Stop Endpoint overtaken by this doorbell
+    if (!be->busy)
+        ringDoorbell(slotId, dci);
     IOLockUnlock(fEventLock);
-    ringDoorbell(slotId, dci);
     return kIOReturnSuccess;
 }
 
@@ -3888,6 +3887,7 @@ void RavynXHCIPort::deliverIsochCompletions(UInt32 slot, UInt32 dci)
 void RavynXHCIPort::bulkThread(void *arg, wait_result_t)
 {
     RavynXHCIPort *self = (RavynXHCIPort *)arg;
+    self->fBulkThread = current_thread();
     while (!self->fBulkStop) {
         // an event filed while this thread delivered would wake nobody, so it only sleeps on an unchanged generation
         UInt32 generation = self->eventGeneration();

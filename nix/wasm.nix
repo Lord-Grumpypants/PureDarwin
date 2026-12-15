@@ -260,6 +260,19 @@ let
       case $f in */CFXMLNode.c|*/CFXMLParser.c|*/CFURLBookmark_PureDarwin.c|*/CFURLResources_PureDarwin.c) continue ;; esac
       emcc $flags -c $f -o obj/$(basename $(dirname $f))_$(basename $f .c).o 2> err.log || { bad=1; grep error: err.log; }
     done
+    # the page has no file system with resource properties, so these report none
+    cat > urlres.c <<'EOF'
+    #include <CoreFoundation/CoreFoundation.h>
+    Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error)
+    { if (value) *(CFTypeRef *)value = NULL; if (error) *error = NULL; return false; }
+    CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys, CFErrorRef *error)
+    { if (error) *error = NULL; return NULL; }
+    Boolean CFURLSetResourcePropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef value, CFErrorRef *error)
+    { if (error) *error = NULL; return false; }
+    Boolean CFURLSetResourcePropertiesForKeys(CFURLRef url, CFDictionaryRef values, CFErrorRef *error)
+    { if (error) *error = NULL; return false; }
+    EOF
+    emcc $flags -c urlres.c -o obj/wasm_urlres.o 2> err.log || { bad=1; grep error: err.log; }
     [ $bad = 0 ]
     emar rcs $out/lib/libCoreFoundation.a obj/*.o
     cp -L inc/CoreFoundation/*.h $out/include/CoreFoundation/
@@ -355,6 +368,19 @@ let
       cc cf objective-c $f -std=gnu11 -fdollars-in-identifiers -fno-common -DCF_BUILDING_CF=1 -DU_SHOW_DRAFT_API=1 \
         -include $cf/Base.subproj/CoreFoundation_Prefix.h -Iinc -Iinc/CoreFoundation -I$compat/include
     done
+    # the page has no file system with resource properties, so these report none
+    cat > urlres.c <<'EOF'
+    #include <CoreFoundation/CoreFoundation.h>
+    Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error)
+    { if (value) *(CFTypeRef *)value = NULL; if (error) *error = NULL; return false; }
+    CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys, CFErrorRef *error)
+    { if (error) *error = NULL; return NULL; }
+    Boolean CFURLSetResourcePropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef value, CFErrorRef *error)
+    { if (error) *error = NULL; return false; }
+    Boolean CFURLSetResourcePropertiesForKeys(CFURLRef url, CFDictionaryRef values, CFErrorRef *error)
+    { if (error) *error = NULL; return false; }
+    EOF
+    cc cf c $PWD/urlres.c -Iinc -Iinc/CoreFoundation -I$compat/include
     srcs=$(sed -n '/mmSrcs = \[/,/\];/p' $top/nix/pkgs/apple/foundation.nix | grep -o '"[^"]*"' | tr -d '"')
     for s in $srcs String.subproj/NSConstantString; do
       case $s in RunLoop.subproj/NSPort|RunLoop.subproj/NSPortMessage|URL.subproj/NSNetServices|XML.subproj/*|*/NSAppleEvent*) continue ;; esac
@@ -475,6 +501,19 @@ let
       case $f in */CFXMLNode.c|*/CFXMLParser.c|*/CFURLBookmark_PureDarwin.c|*/CFURLResources_PureDarwin.c) continue ;; esac
       try cf objective-c $f $cfflags
     done
+    # the page has no file system with resource properties, so these report none
+    cat > urlres.c <<'EOF'
+    #include <CoreFoundation/CoreFoundation.h>
+    Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error)
+    { if (value) *(CFTypeRef *)value = NULL; if (error) *error = NULL; return false; }
+    CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys, CFErrorRef *error)
+    { if (error) *error = NULL; return NULL; }
+    Boolean CFURLSetResourcePropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef value, CFErrorRef *error)
+    { if (error) *error = NULL; return false; }
+    Boolean CFURLSetResourcePropertiesForKeys(CFURLRef url, CFDictionaryRef values, CFErrorRef *error)
+    { if (error) *error = NULL; return false; }
+    EOF
+    cc cf c $PWD/urlres.c -Iinc -Iinc/CoreFoundation -I$compat/include
     srcs=$(sed -n '/mmSrcs = \[/,/\];/p' $top/nix/pkgs/apple/foundation.nix | grep -o '"[^"]*"' | tr -d '"')
     for s in $srcs String.subproj/NSConstantString; do
       # Argon's Darwin-only skips, plus XML (libxml2 is not built for wasm yet) and Apple events
@@ -647,6 +686,13 @@ let
 
   # the graphics frameworks and AppKit for the page on Argon's graphics recipe (linux/nix/packages.nix), as static
   # libraries. WindowServer is rpc_web.c, a canvas per window. CGL and the Wayland pieces have no page counterpart.
+  # Apple's LZFSE reference coder, BSD-3-Clause, the same source the native AppKit uses for asset catalogs
+  lzfseSrc = pkgs.fetchFromGitHub {
+    owner = "lzfse";
+    repo = "lzfse";
+    rev = "lzfse-1.0";
+    sha256 = "1mfh6y6vpvxsdwmqmfbkqkwvxc0pz2dqqc72c6fk9sbsrxxaghd5";
+  };
   appkitWasm = pkgs.runCommand "puredarwin-appkit-wasm" { nativeBuildInputs = [ emcc pkgs.python3 ]; } ''
     ${emSetup}
     top=${lib.fileset.toSource { root = ../.; fileset = lib.fileset.unions [ ../src/Frameworks/Onyx2D ../src/Frameworks/CoreGraphics
@@ -668,7 +714,7 @@ let
       -Iinc/Onyx2D -Iinc/CoreGraphics -I${libobjc2Wasm}/include -I${dispatchWebWasm}/include \
       -I${freetypeWasm}/include/freetype2 -I${harfbuzzWasm}/include/harfbuzz -I${pngWasm}/include -I${jpegWasm}/include \
       -I${zlibWasm}/include -I${fontconfigWasm}/include -I${fontconfigWasm}/include/fontconfig -I${tiffWasm}/include \
-      -I${fribidiWasm}/include/fribidi -I${icuWasm}/include -Wno-everything"
+      -I${fribidiWasm}/include/fribidi -I${icuWasm}/include -I${lzfseSrc}/src -Wno-everything"
     # every file is tried, so one build shows every error left
     bad=0
     cc() { lib=$1; dir=$2; f=$3; mkdir -p obj/$lib
@@ -682,8 +728,10 @@ let
     cc WindowServer $fw/WindowServer rpc_web.c
     cc CGL $fw/OpenGL CGL_web.c
     cc CoreServices $top/src/Libraries/CoreServices LaunchServices.c
+    cc CoreServices $top/src/Libraries/CoreServices UTType.c
     cc CoreServices $top/src/Libraries/CoreServices MultiprocessingCompat.c
     for f in $(cd $fw/AppKit && find . -name '*.m' | sed 's|^\./||' | grep -v '^CoreData_/' | sort); do cc AppKit $fw/AppKit $f; done
+    for f in $(cd ${lzfseSrc}/src && ls lzfse_*.c lzvn_*.c | grep -vx lzfse_main.c); do cc AppKit ${lzfseSrc}/src $f; done
     [ $bad = 0 ]
     for l in Onyx2D CoreGraphics CoreText QuartzCore WindowServer CGL CoreServices AppKit; do emar rcs $out/lib/lib$l.a obj/$l/*.o; done
     cp -r inc $out/include

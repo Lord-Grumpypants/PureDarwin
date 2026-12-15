@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 /*
  * ext4.h - ext2/3/4 on-disk format + in-core structures
  *
@@ -324,9 +325,8 @@ struct ext4mount {
 		uint64_t bbmp, ibmp, itbl;
 	}               *em_group_meta;
 	/* em_fs_lock recursion depth; only ever touched by the lock holder.
-	 * ext4_fs_unlock commits the open journal transaction when the
-	 * outermost hold is released, so a whole (possibly re-entrant) vnop
-	 * is one atomic journal transaction. */
+	 * Releasing the outermost hold hands a due journal txn to the
+	 * committer, which writes it after em_fs_lock is dropped (ext4_jbd.c). */
 	int              em_lock_depth;
 	/* Who holds em_fs_lock, so a thread that blocks acquiring it can name
 	 * the holder. Written by the outermost holder, read racily by waiters -
@@ -353,6 +353,8 @@ struct ext4node {
 	int               e_pending_free; /* unlinked while still open; free at reclaim */
 	// extents and inode released, a late pageout must not allocate into it again
 	int               e_freed;
+	// truncated to zero from a non-zero size, its data goes to disk at the next close for writing
+	int               e_replaced;
 	uint32_t          e_xflags;     // BSD flags ext4 has no inode bit for, kept in trusted.bsdflags
 	uint32_t          e_dbg_last_lblk; /* diagnostic: last logical block logged */
 	void             *e_lock;       /* IOLock*: guards e_raw/e_size/e_vtype against
@@ -383,6 +385,9 @@ int  ext4_free_inode(struct ext4mount *emp, ino_t ino, enum vtype type);
 // orphan list (ext4_vnops.c): frees what a crash left on it, run after journal replay
 int  ext4_orphan_cleanup(struct ext4mount *emp);
 int  ext4_alloc_block(struct ext4mount *emp, uint64_t goal, uint64_t *pblk_out);
+/* Same, but the caller zeroes the block with ext4_zero_blocks before dropping em_fs_lock. */
+int  ext4_alloc_block_nozero(struct ext4mount *emp, uint64_t goal, uint64_t *pblk_out);
+int  ext4_zero_blocks(struct ext4mount *emp, uint64_t pblk, uint32_t count);
 int  ext4_free_block(struct ext4mount *emp, uint64_t pblk);
 void ext4_inode_init_extent_header(struct ext4_inode *inode);
 int  ext4_inode_append_extent(struct ext4mount *emp, ino_t ino,
@@ -453,6 +458,8 @@ int  ext4_init_block_bitmap(struct ext4mount *emp, uint32_t grp,
 /* mount-wide metadata lock (ext4_vfsops.c) */
 void ext4_fs_lock_tagged(struct ext4mount *emp, const char *who);
 #define ext4_fs_lock(emp) ext4_fs_lock_tagged((emp), __func__)
+/* The journal's own short holds: never commits on the way in. With try set, 0 if the lock is busy. */
+int  ext4_fs_lock_meta(struct ext4mount *emp, int try);
 void ext4_fs_unlock(struct ext4mount *emp);
 void ext4_fs_unlock_nocommit(struct ext4mount *emp);
 
@@ -462,15 +469,26 @@ int  ext4_dir_block_check(struct ext4mount *emp, const void *block,
 
 /* ext4_jbd.c - JBD2 journal (replay on mount, write-ahead commit per vnop) */
 int  ext4_jnl_mount(struct ext4mount *emp);   /* locate + replay if needed */
+void ext4_jnl_start(struct ext4mount *emp);     /* commit thread, after mount-time repairs */
 void ext4_jnl_unmount(struct ext4mount *emp);
 /* Record a metadata block write in the currently open transaction (no-op
  * without a journal). Called by ext4_meta_bwrite. */
 int  ext4_jnl_log_block(struct ext4mount *emp, uint64_t pblk, const void *data);
-/* Commit the open transaction: journal writes hit disk before the in-place
- * writes they describe are allowed to (WAL ordering). */
+/* Make every logged metadata change durable (WAL: journal before in-place).
+ * Waits without em_fs_lock unless the caller already holds it. */
 int  ext4_jnl_commit(struct ext4mount *emp);
 /* 1 if the open transaction is due for commit (size/age policy). */
 int  ext4_jnl_should_commit(struct ext4mount *emp);
+/* Under em_fs_lock: hand a due txn to the committer, 1 if it did. The caller
+ * then runs ext4_jnl_kick after dropping em_fs_lock to write it. */
+int  ext4_jnl_rotate_if_due(struct ext4mount *emp);
+/* At vnop start under em_fs_lock: commit first if the open txn is near the log's capacity. */
+void ext4_jnl_make_room(struct ext4mount *emp);
+/* 1 if the open txn is near the log's capacity (racy hint, read before taking em_fs_lock). */
+int  ext4_jnl_room_low(struct ext4mount *emp);
+void ext4_jnl_kick(struct ext4mount *emp);
+/* 1 if pblk is still being committed and must not be reallocated yet. */
+int  ext4_jnl_block_busy(struct ext4mount *emp, uint64_t pblk);
 /* Overlay pending (logged, not yet checkpointed) contents of pblk into out.
  * Returns 1 if an overlay was applied. */
 int  ext4_jnl_read_overlay(struct ext4mount *emp, uint64_t pblk, void *out);

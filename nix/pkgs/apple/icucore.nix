@@ -1,8 +1,10 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , darwinCrossToolchain
 , targetTriple ? "x86_64-apple-darwin20.4"
 , nativeLd
+, ldid
 , libSystem
 ,  # armv6 is 32-bit: no chained fixups, and -mmacosx-version-min does not
    # apply to a plain darwin triple.
@@ -16,6 +18,9 @@
 }:
 
 let
+  # ICU links its dylibs under build names and gets /usr/lib ids after, ld64 only adds the
+  # shared cache's split segment info by itself for a /usr/lib install name
+  splitSeg = lib.optionalString (lib.hasPrefix "x86_64-" targetTriple) "-Wl,-add_split_seg_info";
 in
 stdenv.mkDerivation {
   pname = "puredarwin-icucore";
@@ -51,7 +56,7 @@ stdenv.mkDerivation {
       RANLIB=${darwinCrossToolchain}/bin/${targetTriple}-ranlib \
       CFLAGS="-isysroot $DARWIN_SDK_ROOT -I${libSystem}/usr/include ${lib.optionalString (!isArmv6) "-mmacosx-version-min=26.5"}" \
       CXXFLAGS="-isysroot $DARWIN_SDK_ROOT -I${libSystem}/usr/include ${lib.optionalString (!isArmv6) "-mmacosx-version-min=26.5"} ${lib.optionalString isArmv6 "-O1"}" \
-      LDFLAGS="-fuse-ld=${nativeLd}/bin/ld -nostdlib -L${libSystem}/usr/lib -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib ${lib.optionalString (!isArmv6) "-Wl,-platform_version,macos,26.5,26.5 -Wl,-fixup_chains"} -L${libcxxabiDylib}/usr/lib -L${libcxxDylib}/usr/lib -lc++ -lSystem ${lib.optionalString (compilerRt != null) "${compilerRt}/lib/libcompiler_rt.a"}" \
+      LDFLAGS="-fuse-ld=${nativeLd}/bin/ld ${splitSeg} -nostdlib -L${libSystem}/usr/lib -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib ${lib.optionalString (!isArmv6) "-Wl,-platform_version,macos,26.5,26.5 -Wl,-fixup_chains"} -L${libcxxabiDylib}/usr/lib -L${libcxxDylib}/usr/lib -lc++ -lSystem ${lib.optionalString (compilerRt != null) "${compilerRt}/lib/libcompiler_rt.a"}" \
       ../source/configure \
         --host=${targetTriple}${lib.optionalString stdenv.buildPlatform.isDarwin " --build=${stdenv.buildPlatform.config}"} \
         --with-cross-build=$PWD/../native-build \
@@ -97,6 +102,8 @@ stdenv.mkDerivation {
         ${darwinCrossToolchain}/bin/${targetTriple}-install_name_tool \
           -change "$dep" "/usr/lib/$dep" "$f" 2>/dev/null || true
       done
+      # ldid has no riscv64 cpu type and aborts on those files, that kernel does not check signatures
+      case "${targetTriple}" in riscv64*) ;; *) ${ldid}/bin/ldid -S "$f" ;; esac
     done
     ln -s libicuuc.76.1.dylib $out/usr/lib/libicuuc.76.dylib
     ln -s libicudata.76.1.dylib $out/usr/lib/libicudata.76.dylib
@@ -167,6 +174,7 @@ PCEOF
   dontFixup = true;
 
   meta = with lib; {
+    license = licenses.icu;
     description = "Real ICU, cross-built for x86_64-apple-darwin (libicuuc/libicudata/libicui18n) to back libicucore.A.dylib";
     platforms = platforms.unix;
   };

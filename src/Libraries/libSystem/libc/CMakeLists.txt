@@ -153,6 +153,7 @@ target_sources(libc_static PRIVATE
     gen/FreeBSD/pause.c          # _pause (init halt loop)
     string/FreeBSD/strrchr.c
     string/FreeBSD/strsep.c      # _strsep (exec.c PATH split)
+    string/FreeBSD/timingsafe_bcmp.c
     string/stpcpy.c              # _stpcpy
     string/stpncpy.c             # _stpncpy
     secure/stpcpy_chk.c          # ___stpcpy_chk
@@ -261,6 +262,8 @@ target_sources(libc_static PRIVATE
     stdlib/FreeBSD/strtoimax.c   # _strtoimax / _strtoimax_l (scanf)
     stdlib/FreeBSD/strtoumax.c   # _strtoumax / _strtoumax_l (scanf)
     stdio/FreeBSD/mktemp.c       # _mkstemp / _mkdtemp
+    stdlib/FreeBSD/strtonum.c    # _strtonum
+    gen/FreeBSD/getbsize.c       # _getbsize (ls, df, du)
     stdio/FreeBSD/setbuf.c       # _setbuf (calls setvbuf)
     stdio/FreeBSD/setbuffer.c    # _setbuffer / _setlinebuf (calls setvbuf)
     stdio/FreeBSD/setvbuf.c      # _setvbuf
@@ -271,7 +274,7 @@ target_sources(libc_static PRIVATE
     stdtime/FreeBSD/asctime.c    # _asctime
     stdtime/timezone_unix03.c    # _st_get_timezone / _st_set_timezone (strftime %z)
     libm/pd_libm_sincos_stret.c  # __sincos*_stret / __sincospi*_stret (Apple-only wrappers, not in openlibm; -fno-builtin below)
-    libm/pd_libm_simd.c  # <simd/matrix.h> inverses and identity matrices
+    libm/pd_libm_simd.c  # <simd/matrix.h> inverses and identity matrices, <simd/math.h>'s _simd_pow_f4
     libm/pd_libm_exp10.c         # __exp10 / __exp10f (Apple-only base-10 exp, not in openlibm)
     libm/pd_libm_errhandling.c   # __math_errhandling (math.h's math_errhandling macro)
     libm/pd_libm_nexttowardl.c   # nexttowardl (openlibm's alias emits nothing on Mach-O)

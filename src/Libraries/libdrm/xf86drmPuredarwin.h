@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 /* PureDarwin device discovery for libdrm consumers. */
 #ifndef XF86DRM_PUREDARWIN_H
 #define XF86DRM_PUREDARWIN_H
@@ -23,6 +24,8 @@ int drmPuredarwinGetDevices(drmPuredarwinDevice devices[], int max_devices);
 int drmPuredarwinOpen(const char *class_name, uint32_t user_client_type,
                       uint32_t *connection);
 int drmPuredarwinClose(uint32_t connection);
+/* Open a render descriptor through the authorized IOKit connection. */
+int drmPuredarwinOpenRenderNode(const char *path);
 
 #ifdef __cplusplus
 }

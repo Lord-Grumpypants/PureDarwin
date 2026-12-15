@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 # packages.nix: Argon, PureDarwin's desktop, built for Linux on GNUstep's libobjc2 from this tree.
 # each layer installs lib/ and include/ into its own output and finds the earlier layers through a joined root
 { pkgs, argonSrc, revision ? "dirty" }:
@@ -168,6 +169,7 @@ let
       ws=$top/build/ws-gen; mkdir -p $ws
       wp=$(pkg-config --variable=pkgdatadir wayland-protocols)
       for x in $wp/stable/xdg-shell/xdg-shell.xml:xdg-shell $wp/stable/linux-dmabuf/linux-dmabuf-v1.xml:linux-dmabuf-v1 \
+               $wp/staging/alpha-modifier/alpha-modifier-v1.xml:alpha-modifier-v1 \
                $fw/WindowServer/wlr-layer-shell-unstable-v1.xml:wlr-layer-shell-unstable-v1 \
                $fw/WindowServer/wlr-output-management-unstable-v1.xml:wlr-output-management-unstable-v1 \
                $fw/WindowServer/pd-window-position-v1.xml:pd-window-position-v1 \

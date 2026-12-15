@@ -169,6 +169,7 @@ private:
     bool     gpuGetDisplayInfo(uint32_t *outWidth, uint32_t *outHeight);
     // every scanout's size, 0x0 where the host has it off
     enum { kMaxDisplays = 16 };
+    void     publishDisplayState();
     bool     gpuGetScanouts(uint32_t widths[kMaxDisplays], uint32_t heights[kMaxDisplays]);
     IOVirtIOGPUDisplay *fDisplays[kMaxDisplays];
     // a presenter's flip pair per scanout, the resource it last flipped to or 0 before its first flip
@@ -176,7 +177,6 @@ private:
     uint32_t     fPresentedRes[kMaxDisplays];
     // a framebuffer for every scanout past the first the host has on, and news of the rest
     void     updateDisplays();
-    bool     gpuCreateResource2D(uint32_t resourceId, uint32_t width, uint32_t height);
     bool     gpuSetScanout(uint32_t scanoutId, uint32_t resourceId, uint32_t width, uint32_t height);
     bool     gpuTransferToHost2D(uint32_t resourceId, uint32_t x, uint32_t y,
                                  uint32_t width, uint32_t height);
@@ -200,6 +200,8 @@ private:
     static void flushCallback(thread_call_param_t self, thread_call_param_t);
 
 public:
+    // a linear B8G8R8X8 resource, for drm dumb buffers among others
+    bool     gpuCreateResource2D(uint32_t resourceId, uint32_t width, uint32_t height);
     bool     gpuPresent(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
     // Hand the pixel-push cadence back to the driver. A client that presents
@@ -208,6 +210,13 @@ public:
 
 private:
     bool         fConsolePaused;
+    bool         fConsoleRestored;
+    void         restoreConsole();
+    // the compositor talks to this driver through its own clients, never IOFramebuffer::open(), so
+    // IOGraphics does not list it for shutdown messages and it listens to the root domain itself
+    IONotifier  *fShutdownNotifier;
+    static IOReturn systemShutdown(void *target, void *refCon, UInt32 messageType, IOService *provider,
+                                   void *messageArgument, vm_size_t argSize);
     // Stop/resume the kernel graphics console, which draws into the very same
     // framebuffer pages a client composites into.
     void     setConsoleDrawing(bool enable);
@@ -218,12 +227,14 @@ public:
     bool     gpu3DDestroyContext(uint32_t ctxId);
     bool     gpu3DCreateResource(uint32_t resId, uint32_t target, uint32_t format,
                                  uint32_t bind, uint32_t width, uint32_t height);
+    // every field of RESOURCE_CREATE_3D, for the drm node's virgl resources
+    bool     gpu3DCreateResourceEx(uint32_t resId, const uint32_t fields[10]);
     bool     gpu3DCtxAttachResource(uint32_t ctxId, uint32_t resId);
     bool     gpu3DTransfer(bool toHost, uint32_t ctxId, uint32_t resId,
                            uint32_t x, uint32_t y, uint32_t z,
                            uint32_t w, uint32_t h, uint32_t d,
                            uint32_t level, uint32_t stride, uint64_t offset,
-                           uint64_t fenceId);
+                           uint64_t fenceId, uint32_t layerStride = 0);
     bool     gpu3DTransferToHost(uint32_t ctxId, uint32_t resId, uint32_t width,
                                  uint32_t height, uint32_t stride, uint64_t fenceId);
     bool     gpu3DSubmit(uint32_t ctxId, IOBufferMemoryDescriptor *cmd, uint32_t cmdLen,
@@ -308,6 +319,8 @@ public:
     virtual void stop(IOService * provider) override;
 
     virtual IOReturn enableController() override;
+    // shutdown and restart give the screen back to the text console
+    virtual IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 
     virtual const char * getPixelFormats() override;
     virtual IOReturn getCurrentDisplayMode(IODisplayModeID * displayMode,

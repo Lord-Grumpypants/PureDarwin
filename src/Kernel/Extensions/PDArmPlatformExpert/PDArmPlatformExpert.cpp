@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOKitKeys.h>
@@ -13,9 +14,10 @@
 #include "PDSun50iUSB.h"
 #include "PDSun50iWatchdog.h"
 #include "PDTegraWatchdog.h"
-#include "PDSg2002.h"
 #include "PDPerfControl.h"
+#include "PDQcomEPSS.h"
 #include "PDSun60iDVFS.h"
+#include "PDSun60iSDIO.h"
 
 class PDArmPlatformExpert : public IODTPlatformExpert
 {
@@ -23,7 +25,6 @@ class PDArmPlatformExpert : public IODTPlatformExpert
 
 private:
 	PDArmCPU *bootCPU;
-	IOService *fEMMCNub;
 	IOService *fFramebufferNub;
 	IOMemoryMap *fRTCMap;
 	volatile uint32_t *fRTC;
@@ -48,7 +49,6 @@ protected:
 	virtual bool initPlatformInterrupts(void);
 	virtual void initPlatformInterruptsLate(void);
 	virtual const char *platformModelName(void);
-	void publishBcm2835EMMC(void);
 	void publishBcm283xFramebuffer(void);
 	void startQemuRTC(void);
 	static void publishRTC(thread_call_param_t self, thread_call_param_t);
@@ -68,8 +68,13 @@ pdArmHaltRestart(unsigned int type)
 
 	if (PE_parse_boot_argn("pdhaltlog", &log, sizeof(log)) && log != 0)
 		IOLog("pdhaltlog: psci handler, type %u\n", type);
-	if (type == kPERestartCPU) return PDArmCPU::systemReset(false);
 	if (type == kPEHaltCPU) return PDArmCPU::systemReset(true);
+	if (type != kPERestartCPU && type != kPEPanicRestartCPU && type != kPEPanicRestartCPUNoCallouts)
+		return -1;
+	PDSun50iWatchdog_arm();
+	PDArmCPU::systemReset(false);
+	// psci returned: an allwinner watchdog, when the board has one, resets it instead
+	PDSun50iWatchdog_reset();
 	return -1;
 }
 #endif
@@ -118,29 +123,24 @@ PDArmPlatformExpert::start(IOService *provider)
 
 	initPlatformInterruptsLate();
 
-#if defined(__arm__) && !defined(__arm64__)
-	publishBcm2835EMMC();
-#endif
-
 	publishBcm283xFramebuffer();
 	startQemuRTC();
 
 #if defined(__arm64__)
 	pd_perfcontrol_start();
 	PDSun60iDVFS_start();
+	PDQcomEPSS_start();
 	PE_halt_restart = pdArmHaltRestart;
 	if (PDSun50i_isPlatform()) {
 		PDSun50iWatchdog_start();
 		PDSun50iMMC_publish(this);
 		if (PDSun50iUSB_init())
 			PDSun50iUSB_publish(this);
-	} else if (PDSg2002_isPlatform()) {
-		PDSg2002Watchdog_start();
-		PDSg2002_publish(this);
 	} else {
 		publishSocNubs();
 		PDSun50iWatchdog_startFromDeviceTree();
 		PDTegraWatchdog_startFromDeviceTree();
+		PDSun60iSDIO_start();
 	}
 #endif
 
@@ -349,39 +349,9 @@ fail:
 	OSSafeReleaseNULL(nub);
 }
 
-#if defined(__arm__) && !defined(__arm64__)
-// The Pi's bootloader device tree describes only gpio and uart, so nothing ever
-// provides for the SD host controller. Publish the nub ourselves; PDBcm2835SD
-// hardcodes the register address and needs the provider only to match against.
-//
-// Service plane only: matching uses IOProviderClass/IONameMatch, and a nub in
-// the device-tree plane would be fed to IODTPlatformExpert::getNubResources()
-// to have a "reg" property resolved that this one does not have.
-void
-PDArmPlatformExpert::publishBcm2835EMMC(void)
-{
-	if (fEMMCNub != NULL) return;
-
-	IOService *nub = OSTypeAlloc(IOPlatformDevice);
-	if (nub == NULL) goto fail;
-
-	if (!nub->init()) goto fail;
-	nub->setName("emmc");
-	if (!nub->attach(this)) goto fail;
-
-	fEMMCNub = nub;
-	nub->registerService();
-	IOLog("PDArmPlatformExpert: published emmc nub for the SD host\n");
-	return;
-
-fail:
-	IOLog("PDArmPlatformExpert: could not publish the emmc nub\n");
-	OSSafeReleaseNULL(nub);
-}
-#endif
-
 static bool pd_platform_is_bcm283x(void);
 static bool sPDVirtualMac;
+static char sPDAcpiModel[64];
 
 // a VirtualMac2,1's identity as a 26.6.2 Virtualization.framework guest shows it (pd-ref ioreg).
 // pad 32 is a fixed 32 byte field, 0 a plain C string, word a 32-bit value
@@ -438,14 +408,27 @@ pd_set_identity(IORegistryEntry *e, const PDIdentityProp *props, size_t n)
 	}
 }
 
-// QEMU virt: the loader's "ACPI" placeholder root, or a carried-over linux,dummy-virt
+// the loader's root on an ACPI boot: compatible "ACPI", model the SMBIOS machine name
+static bool
+pd_root_is_acpi(IORegistryEntry *root)
+{
+	OSData *c = OSDynamicCast(OSData, root->getProperty("compatible"));
+
+	return c != NULL && c->getLength() >= 5 && memcmp(c->getBytesNoCopy(), "ACPI", 5) == 0;
+}
+
+// QEMU virt: an ACPI root whose model is still the "ACPI" placeholder (QEMU's SMBIOS, or an
+// older loader), or a carried-over linux,dummy-virt
 static bool
 pd_root_is_qemu(IORegistryEntry *root)
 {
 	OSData *c = OSDynamicCast(OSData, root->getProperty("compatible"));
+	OSData *m = OSDynamicCast(OSData, root->getProperty("model"));
 
 	if (c == NULL || c->getLength() == 0) return false;
-	if (c->getLength() >= 5 && memcmp(c->getBytesNoCopy(), "ACPI", 5) == 0) return true;
+	if (pd_root_is_acpi(root))
+		return m == NULL || m->getLength() < 5 || memcmp(m->getBytesNoCopy(), "ACPI", 5) == 0 ||
+		    memcmp(m->getBytesNoCopy(), "QEMU", 4) == 0;
 	return pd_compat_has(c, "linux,dummy-virt");
 }
 
@@ -487,7 +470,7 @@ PDArmPlatformExpert::processTopLevel(IORegistryEntry *root)
 	if (root == NULL || pd_platform_is_bcm283x()) return;
 
 	// a real board keeps its tree's identity, target-type and /product name come from it too
-	if (!pd_root_is_qemu(root)) {
+	if (!pd_root_is_qemu(root) && !pd_root_is_acpi(root)) {
 		char name[64], first[64] = "";
 		OSData *c = OSDynamicCast(OSData, root->getProperty("compatible"));
 
@@ -506,8 +489,13 @@ PDArmPlatformExpert::processTopLevel(IORegistryEntry *root)
 		return;
 	}
 
+	// an ACPI machine (X13s, X Elite) is named by the loader's SMBIOS model, taken before the
+	// identity below replaces it, hw.model and /product's product-name show it
+	if (!pd_root_is_qemu(root)) pd_board_name(root, sPDAcpiModel, sizeof(sPDAcpiModel));
+
 	// QEMU virt stands in for Apple's virtual platform: MobileGestalt's hardware model (and
-	// mobileactivationd's hactivation) comes from the root target-type, as on a VMA2MACOS guest
+	// mobileactivationd's hactivation) comes from the root target-type, as on a VMA2MACOS guest.
+	// An ACPI machine keeps the same identity underneath, it has no product type of its own
 	if (root->getProperty("target-type") == NULL) pd_set_string(root, "target-type", "VMA2MACOS");
 
 	// MobileGestalt's ProductType is nil without the rest of a VirtualMac2,1's identity
@@ -525,6 +513,7 @@ PDArmPlatformExpert::processTopLevel(IORegistryEntry *root)
 		IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
 		if (product != NULL) {
 			pd_set_identity(product, kPDVirtualMacProduct, sizeof(kPDVirtualMacProduct) / sizeof(kPDVirtualMacProduct[0]));
+			if (sPDAcpiModel[0] != '\0') pd_set_string(product, "product-name", sPDAcpiModel);
 			product->release();
 		}
 		sPDVirtualMac = true;
@@ -654,6 +643,7 @@ PDArmPlatformExpert::platformModelName(void)
 	static char sModel[64];
 	IORegistryEntry *root;
 
+	if (sPDAcpiModel[0] != '\0') return sPDAcpiModel;
 	if (sPDVirtualMac) return "VirtualMac2,1";
 	if (sModel[0] != '\0') return sModel;
 

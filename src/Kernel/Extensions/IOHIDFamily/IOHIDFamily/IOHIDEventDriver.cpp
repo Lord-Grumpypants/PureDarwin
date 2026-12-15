@@ -25,12 +25,15 @@
 #include <AssertMacros.h>
 #include "IOHIDEventDriver.h"
 #include "IOHIDInterface.h"
+#include "IOHIDDevice.h"
+#include "IOHIDElementPrivate.h"
 #include "IOHIDKeys.h"
 #include "IOHIDTypes.h"
 #include "AppleHIDUsageTables.h"
 #include "IOHIDPrivateKeys.h"
 #include <IOKit/hid/IOHIDUsageTables.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOWorkLoop.h>
 #include "IOHIDFamilyTrace.h"
 #include "IOHIDEventTypes.h"
 #include "IOHIDDebug.h"
@@ -38,6 +41,7 @@
 #include <IOKit/hidsystem/IOHIDShared.h>
 #include "IOHIDEventServiceKeys.h"
 #include "IOHIDFamilyPrivate.h"
+#include "PDHIDEventQueue.h"
 
 enum {
     kIOHIDEventDriverDebugSkipGCAuth    = 0x00000001
@@ -277,6 +281,17 @@ exit:
 //====================================================================================================
 void IOHIDEventDriver::free ()
 {
+    // a queued LED call holds a reference, so none is queued here; one that dropped the last reference
+    // itself is freed by its thread once it returns. The handler went with didTerminate or handleStop.
+    if (_reserved && _led.call) {
+        assert(!_led.registered);
+        thread_call_free(_led.call);
+        _led.call = NULL;
+    }
+    if (_reserved && _led.lock) {
+        IOLockFree(_led.lock);
+        _led.lock = NULL;
+    }
     OSSafeReleaseNULL(_relative.elements);
     OSSafeReleaseNULL(_multiAxis.elements);
     OSSafeReleaseNULL(_digitizer.transducers);
@@ -339,6 +354,7 @@ bool IOHIDEventDriver::handleStart(IOService *provider)
     OSSerializer    *debugSerializer    = NULL;
     UInt32          bootProtocol        = 0;
     bool            result              = false;
+    bool            shim                = false;
     
     _interface = OSDynamicCast(IOHIDInterface, provider);
     require(_interface, exit);
@@ -355,6 +371,7 @@ bool IOHIDEventDriver::handleStart(IOService *provider)
     // Check to see if this is a product of an IOHIDDeviceShim
     while (NULL != (service = service->getProvider())) {
         if(service->metaCast("IOHIDDeviceShim")) {
+            shim = true;
             require(service->metaCast("IOHIDPointingEventDevice") ||
                     service->metaCast("IOHIDKeyboardEventDevice"), exit);
         }
@@ -417,6 +434,12 @@ bool IOHIDEventDriver::handleStart(IOService *provider)
     
     setProperty("DebugState", debugSerializer);
     
+    // a keyboard's lock LEDs follow the kernel's lock state, as the PS/2 and USB boot keyboards do; a shim's
+    // keyboard drives its own. The handler is registered once start has succeeded (start below).
+    if (_led.elements && _led.elements->getCount() && !shim && (_led.lock = IOLockAlloc()))
+        _led.call = thread_call_allocate_with_options(&IOHIDEventDriver::setLockLEDs, this,
+                                                      THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+
     result = true;
     
 exit:
@@ -517,7 +540,168 @@ UInt32 IOHIDEventDriver::getCountryCode ()
 //====================================================================================================
 void IOHIDEventDriver::handleStop(  IOService * provider __unused )
 {
+    // after didTerminate this finds nothing to do. Only this driver terminating, its provider staying, comes
+    // here first: a report being sent then still goes to a device that is not going away, and the call's
+    // reference keeps the driver until it returns.
+    stopLockLEDs(NULL, 0);
     //_interface->close(this);
+}
+
+//====================================================================================================
+// IOHIDEventDriver::start
+//====================================================================================================
+// the LED handler only for a driver that started, so didTerminate or handleStop always takes it down
+bool IOHIDEventDriver::start(IOService * provider)
+{
+    if (!super::start(provider))
+        return false;
+    if (_led.call) {
+        _led.registered = PDHIDRegisterLEDHandler(&IOHIDEventDriver::lockLEDsChanged, this);
+        if (!_led.registered)
+            IOLog("IOHIDEventDriver: 0x%llx: no room for another lock LED handler, its lights stay as they are\n",
+                  getRegistryEntryID());
+    }
+    return true;
+}
+
+//====================================================================================================
+// IOHIDEventDriver::stopLockLEDs
+//====================================================================================================
+// From didTerminate and handleStop, which run under the work loop gate. Nothing here waits for the LED call,
+// as its output report may wait for that gate (IOHIDUserDevice's set report does); unregistering waits only
+// for lockLEDsChanged, which waits for nothing. Once the handler is unregistered no new call is queued; a
+// queued one is cancelled with its reference. If one is sending a report now, didTerminate is deferred (true
+// is returned) and that call completes it when it is done, so the driver stops, and the device and its
+// provider go, only after it.
+bool IOHIDEventDriver::stopLockLEDs(IOService * provider, IOOptionBits options)
+{
+    bool cancelled, deferred = false;
+
+    if (_led.registered) {
+        PDHIDUnregisterLEDHandler(&IOHIDEventDriver::lockLEDsChanged, this);
+        _led.registered = false;
+    }
+    if (!_led.call)
+        return false;
+    IOLockLock(_led.lock);
+    _led.stopped = true;
+    cancelled = thread_call_cancel(_led.call);
+    if (_led.inCall && provider && !_led.deferProvider) {
+        provider->retain();
+        _led.deferProvider = provider;
+        _led.deferOptions = options;
+        deferred = true;
+    }
+    IOLockUnlock(_led.lock);
+    if (cancelled)
+        release();
+    return deferred;
+}
+
+//====================================================================================================
+// IOHIDEventDriver::lockLEDsChanged
+//====================================================================================================
+// called on the kernel's console thread call, under the handler lock that unregistering takes, so the driver
+// is alive here: the output report may wait for the device, so it goes out on this driver's own thread call,
+// which holds a reference while it is queued
+void IOHIDEventDriver::lockLEDsChanged(void * target, UInt8 leds)
+{
+    IOHIDEventDriver * self = (IOHIDEventDriver *)target;
+
+    __atomic_store_n(&self->_led.state, leds, __ATOMIC_RELEASE);
+    self->retain();
+    // already queued: that one holds a reference and sends the latest state
+    if (thread_call_enter(self->_led.call))
+        self->release();
+}
+
+//====================================================================================================
+// IOHIDEventDriver::setLockLEDs
+//====================================================================================================
+void IOHIDEventDriver::setLockLEDs(thread_call_param_t driver, thread_call_param_t)
+{
+    IOHIDEventDriver * self = (IOHIDEventDriver *)driver;
+    IOService * provider;
+    IOOptionBits options;
+    bool run;
+
+    IOLockLock(self->_led.lock);
+    run = !self->_led.stopped;
+    self->_led.inCall = run;
+    IOLockUnlock(self->_led.lock);
+
+    if (run)
+        self->postLockLEDs(__atomic_load_n(&self->_led.state, __ATOMIC_ACQUIRE));
+
+    IOLockLock(self->_led.lock);
+    self->_led.inCall = false;
+    provider = self->_led.deferProvider;
+    options = self->_led.deferOptions;
+    self->_led.deferProvider = NULL;
+    IOLockUnlock(self->_led.lock);
+
+    // didTerminate waited for this report: close the interface, which lets the driver stop, and finish it
+    if (provider) {
+        bool defer = false;
+
+        if (self->_interface)
+            self->_interface->close(self);
+        self->_interface = NULL;
+        self->super::didTerminate(provider, options, &defer);
+        provider->release();
+    }
+    self->release();
+}
+
+//====================================================================================================
+// IOHIDEventDriver::postLockLEDs
+//====================================================================================================
+// on the device's work loop, which is its element lock: postElementValues never builds a report from a
+// half-written value
+static IOReturn pdSetLockLEDValues(OSObject * owner __unused, void * arg0, void * arg1, void * arg2, void * arg3)
+{
+    OSArray *               elements = (OSArray *)arg0;
+    UInt8                   leds = (UInt8)(uintptr_t)arg1;
+    IOHIDElementCookie *    cookies = (IOHIDElementCookie *)arg2;
+    UInt32 *                count = (UInt32 *)arg3;
+
+    for (unsigned i = 0; i < elements->getCount() && *count < 3; i++) {
+        IOHIDElementPrivate * element = OSDynamicCast(IOHIDElementPrivate, elements->getObject(i));
+        IOHIDElementValue *   value;
+        UInt8                 bit;
+
+        if (!element)
+            continue;
+        switch (element->getUsage()) {
+        case kHIDUsage_LED_NumLock:     bit = kPDHIDLEDNumLock;     break;
+        case kHIDUsage_LED_CapsLock:    bit = kPDHIDLEDCapsLock;    break;
+        case kHIDUsage_LED_ScrollLock:  bit = kPDHIDLEDScrollLock;  break;
+        default:                        continue;
+        }
+        // as IOHIDElementPrivate::setValue does, without posting each one
+        value = element->getElementValue();
+        value->generation++;
+        value->value[0] = (leds & bit) ? 1 : 0;
+        value->generation++;
+        cookies[(*count)++] = element->getCookie();
+    }
+    return kIOReturnSuccess;
+}
+
+// the lock LED elements take the new state and go out together, in one output report per report ID; an LED
+// the device does not have is left alone
+void IOHIDEventDriver::postLockLEDs(UInt8 leds)
+{
+    IOHIDElementCookie  cookies[3];
+    UInt32              count = 0;
+    IOHIDDevice *       device = _interface ? OSDynamicCast(IOHIDDevice, _interface->getProvider()) : NULL;
+    IOWorkLoop *        workLoop = device ? device->getWorkLoop() : NULL;
+
+    if (!workLoop)
+        return;
+    workLoop->runAction(&pdSetLockLEDValues, this, _led.elements, (void *)(uintptr_t)leds, cookies, &count);
+    if (count)
+        device->postElementValues(cookies, count);
 }
 
 //=============================================================================================
@@ -525,6 +709,12 @@ void IOHIDEventDriver::handleStop(  IOService * provider __unused )
 //=============================================================================================
 bool IOHIDEventDriver::didTerminate( IOService * provider, IOOptionBits options, bool * defer )
 {
+    // no LED update once the device is going away. One being sent now finishes this when it is done: the
+    // interface stays open until then, as closing a terminated provider schedules the stop (IOService::close).
+    if (stopLockLEDs(provider, options)) {
+        *defer = true;
+        return true;
+    }
     if (_interface)
         _interface->close(this);
     _interface = NULL;

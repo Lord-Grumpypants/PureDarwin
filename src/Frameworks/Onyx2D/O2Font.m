@@ -8,6 +8,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 #import <Onyx2D/O2Font.h>
 #import <Onyx2D/O2Exceptions.h>
 #import "O2Encoding.h"
+#import <objc/runtime.h>
 
 @implementation O2Font
 static NSArray *_preferredFontNames = nil;
@@ -433,8 +434,46 @@ NSString *O2MacRomanGlyphNames[256]={
 extern O2FontRef O2FontCreateWithFontName_platform(NSString *name);
 extern O2FontRef O2FontCreateWithDataProvider_platform(O2DataProviderRef provider);
 
+static char O2FontRequestedNameKey;
+
+// an O2Font is size independent, so one per name is shared. Without this every NSFont size made its
+// own O2Font, and on PureDarwin each one holds its font file open through FreeType: a game drawing text
+// at many sizes ran out of file descriptors with the same few font files open over and over
+static NSMutableDictionary *O2FontNameCache;
+
 O2FontRef O2FontCreateWithFontName(NSString *name) {
-   return O2FontCreateWithFontName_platform(name);
+   O2FontRef font=nil;
+
+   if(name!=nil){
+    @synchronized([O2Font class]){
+     font=[[O2FontNameCache objectForKey:name] retain];
+    }
+    if(font!=nil)
+     return font;
+   }
+
+   font=O2FontCreateWithFontName_platform(name);
+
+   // the face goes by its own name from here on, the name it was asked for is kept for the callers that need it
+   if(font!=nil && name!=nil){
+    objc_setAssociatedObject(font,&O2FontRequestedNameKey,name,OBJC_ASSOCIATION_COPY_NONATOMIC);
+    @synchronized([O2Font class]){
+     O2FontRef existing=[O2FontNameCache objectForKey:name];
+
+     // another thread made the same font meanwhile: use the cached one, drop ours
+     if(existing!=nil){
+      [existing retain];
+      [font release];
+      font=existing;
+     }
+     else {
+      if(O2FontNameCache==nil)
+       O2FontNameCache=[[NSMutableDictionary alloc] init];
+      [O2FontNameCache setObject:font forKey:name];
+     }
+    }
+   }
+   return font;
 }
 
 O2FontRef O2FontCreateWithDataProvider(O2DataProviderRef provider) {
@@ -451,6 +490,11 @@ void      O2FontRelease(O2FontRef self) {
 
 O2FontPlatformType O2FontGetPlatformType(O2Font *self) {
    return self->_platformType;
+}
+
+// the name the font was asked for, a face's own full name may be another
+NSString *O2FontGetRequestedName(O2FontRef self) {
+   return objc_getAssociatedObject(self,&O2FontRequestedNameKey) ?: self->_name;
 }
 
 CFStringRef O2FontCopyFullName(O2FontRef self) {

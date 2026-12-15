@@ -2042,6 +2042,7 @@ objc_opt_isKindOfClass(id obj, Class otherClass)
 #if __OBJC2__
     if (slowpath(!obj)) return NO;
     Class cls = obj->getIsa();
+    if (slowpath(!cls)) return NO;
     if (fastpath(!cls->hasCustomCore())) {
         for (Class tcls = cls; tcls; tcls = tcls->getSuperclass()) {
             if (tcls == otherClass) return YES;
@@ -2192,6 +2193,14 @@ objc_retainAutoreleasedReturnValue(id obj)
     return objc_retain(obj);
 }
 
+id
+objc_claimAutoreleasedReturnValue(id obj)
+{
+    // With this runtime's marker-based protocol, a caller without a marker
+    // takes the existing retain fallback unless a handoff was recorded.
+    return objc_retainAutoreleasedReturnValue(obj);
+}
+
 // Accept a value returned through a +0 autoreleasing convention for use at +0.
 id
 objc_unsafeClaimAutoreleasedReturnValue(id obj)
@@ -2251,6 +2260,10 @@ __attribute__((objc_nonlazy_class))
 
 __attribute__((objc_nonlazy_class))
 @implementation NSObject
+
+// A subclass or category can explicitly invoke the root +load hook.
++ (void)load {
+}
 
 + (void)initialize {
 }

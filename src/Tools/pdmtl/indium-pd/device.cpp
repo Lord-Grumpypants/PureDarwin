@@ -1,3 +1,4 @@
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 // indium-pd: the device and its resources. Indium's interface headers are 0BSD (darlinghq/indium),
 // this implementation is ours
 #include "pd.hpp"
@@ -213,6 +214,8 @@ namespace IndiumPD {
 		{ Indium::PixelFormat::R16Sint, 49, 2 },         { Indium::PixelFormat::RG16Sint, 50, 4 },
 		{ Indium::PixelFormat::RGBA16Sint, 51, 8 },      { Indium::PixelFormat::R32Sint, 52, 4 },
 		{ Indium::PixelFormat::RG32Sint, 53, 8 },        { Indium::PixelFormat::RGBA32Sint, 54, 16 },
+		// ASTC 4x4: bytes per 4x4 block, as the BC formats (airjitd/texture.h 55-56)
+		{ Indium::PixelFormat::ASTC_4x4_LDR, 55, 16 },   { Indium::PixelFormat::ASTC_4x4_sRGB, 56, 16 },
 	};
 
 	int pdFormat(Indium::PixelFormat format) {
@@ -234,7 +237,7 @@ namespace IndiumPD {
 	// texels a block spans each way: 4 for the block compressed formats, else 1 (formatBytes is then per block)
 	size_t formatBlock(Indium::PixelFormat format) {
 		int f = pdFormat(format);
-		return f >= 29 && f <= 42 ? 4 : 1;
+		return (f >= 29 && f <= 42) || f == 55 || f == 56 ? 4 : 1;
 	}
 
 	size_t formatRowBytes(Indium::PixelFormat format, size_t width) {
@@ -371,8 +374,16 @@ namespace IndiumPD {
 
 	// a surface's new contents are copied in when the surface moved on since the last use
 	void Texture::pullSurface() const {
-		if (_link && _link->pull && _link->pull(bytes(), _bpr))
+		if (_parent)
+			_parent->pullSurface();
+		else if (_link && _link->pull && _link->pull(bytes(), _bpr))
 			pdmtl_dirty(_off, (uint32_t)_total);
+	}
+
+	std::shared_ptr<Texture> Texture::surfaceOwner() {
+		if (_parent)
+			return _parent->surfaceOwner();
+		return _link ? shared_from_this() : nullptr;
 	}
 
 	bool Texture::describe(struct PDDrawTex *t) const {
@@ -387,7 +398,6 @@ namespace IndiumPD {
 		// the CPU writes such a texture through its buffer, which tells nobody
 		if (_cpuWritten)
 			pdmtl_dirty(_off, (uint32_t)_total);
-		pullSurface();
 		t->id = 1, t->off = _off, t->w = (uint32_t)_desc.width, t->h = (uint32_t)_desc.height;
 		t->bpr = (uint32_t)_bpr, t->fmt = (uint32_t)f;
 		return true;
@@ -499,6 +509,19 @@ namespace IndiumPD {
 			}
 		}
 		pdmtl_dirty(_off, (uint32_t)_total);
+		if (getenv("PD_INDIUM_TRACE")) {
+			static int shown;
+
+			if (shown++ < 60) {
+				size_t lit = 0, total = row * rows;
+
+				for (size_t y = 0; y < rows; y++)
+					for (size_t x = 0; x < row; x++)
+						lit += ((const uint8_t *)src)[y * bytesPerRow + x] != 0;
+				fprintf(stderr, "PD-INDIUM replaceRegion fmt %d %zux%zu at %zu,%zu level %zu row %zu pitch %zu nonzero %zu of %zu\n", (int)_desc.pixelFormat,
+				        (size_t)region.size.width, (size_t)region.size.height, (size_t)region.origin.x, (size_t)region.origin.y, level, bytesPerRow, pitch, lit, total);
+			}
+		}
 	}
 
 	SamplerState::SamplerState(std::shared_ptr<Device> device, const Indium::SamplerDescriptor &d): _device(device) {
@@ -506,6 +529,12 @@ namespace IndiumPD {
 		         (d.magFilter == Indium::SamplerMinMagFilter::Linear ? 4u : 0) | (uint32_t)d.sAddressMode << 8 |
 		         (uint32_t)d.tAddressMode << 12 | (uint32_t)d.rAddressMode << 16 | (uint32_t)d.mipFilter << 4 |
 		         (d.normalizedCoordinates ? 0x80000000u : 0) | PD_SAMP_VALID;
+		if (getenv("PD_INDIUM_TRACE")) {
+			static int shown;
+
+			if (shown++ < 12)
+				fprintf(stderr, "PD-INDIUM sampler flags %08x normalized %d\n", _flags, (int)d.normalizedCoordinates);
+		}
 	}
 
 	std::shared_ptr<Indium::Device> SamplerState::device() {
@@ -707,6 +736,13 @@ namespace IndiumPD {
 
 	std::shared_ptr<Indium::Texture> Device::newTexture(const Indium::TextureDescriptor &desc) {
 		Indium::ensureStarted();
+		if (getenv("PD_INDIUM_TRACE")) {
+			static int shown;
+
+			if (shown++ < 80)
+				fprintf(stderr, "PD-INDIUM newTexture fmt %d type %d %zux%zux%zu levels %zu slices %zu usage %x\n", (int)desc.pixelFormat, (int)desc.textureType,
+				        (size_t)desc.width, (size_t)desc.height, (size_t)desc.depth, (size_t)desc.mipmapLevelCount, (size_t)desc.arrayLength, (unsigned)desc.usage);
+		}
 		return std::make_shared<Texture>(shared_from_this(), desc);
 	}
 

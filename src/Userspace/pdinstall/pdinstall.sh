@@ -1,4 +1,6 @@
 #!/bin/sh
+#!/bin/sh
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 # pdinstall: installs PureDarwin from the running system onto an APFS volume
 # the app reads its stdout, one line each: "step <name>", "progress <0-100>", "run <command>", "error <text>", "done <text>"
 

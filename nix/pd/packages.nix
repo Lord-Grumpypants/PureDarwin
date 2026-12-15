@@ -3,6 +3,21 @@
 # Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { pkgs, lib, self, callPackage }:
 
+let
+  rebuildRecipe = import ../lib/rebuild-recipe.nix { inherit lib; inherit (pkgs) runCommand python3; };
+  appkitRebuild = pd: rebuildRecipe {
+    pkg = pd.appkit;
+    name = "AppKit";
+    inherit (pd.appkit) ccLine;
+    # headers added since the image was built get staged like the rest
+    prepare = ''
+      for h in $(find . -name '*.h' -not -path './staged/*'); do
+        [ -e staged/AppKit/$(basename $h) ] || ln -s ../../$h staged/AppKit/
+      done
+    '';
+    relinkCopies = [ "staged/AppKit" ];
+  };
+in
 {
   ncurses = callPackage ../pkgs/base/ncurses.nix {
     ncurses = pkgs.ncurses;
@@ -29,6 +44,8 @@
   };
   appFrameworks = callPackage ../pkgs/apple/app-frameworks.nix {
     zlibHeaders = pkgs.zlib.dev;
+    vulkanHeaders = pkgs.vulkan-headers;
+    libvaHeaders = pkgs.libva-minimal.dev;
     srcs = {
                     CoreMedia = ../../src/Frameworks/CoreMedia;
                     UniformTypeIdentifiers = ../../src/Frameworks/UniformTypeIdentifiers;
@@ -43,6 +60,7 @@
                     GameKit = ../../src/Frameworks/GameKit;
                     GameController = ../../src/Frameworks/GameController;
                     ForceFeedback = ../../src/Frameworks/ForceFeedback;
+                    OpenAL = ../../src/Frameworks/OpenAL;
                     CoreHaptics = ../../src/Frameworks/CoreHaptics;
                     ModelIO = ../../src/Frameworks/ModelIO;
                     VideoToolbox = ../../src/Frameworks/VideoToolbox;
@@ -59,11 +77,62 @@
                     AddressBook = ../../src/Frameworks/AddressBook;
                     HIServices = ../../src/Frameworks/HIServices;
                     libcups = ../../src/Libraries/libcups;
+                    Accelerate = ../../src/Frameworks/Accelerate;
+                    AVFAudio = ../../src/Frameworks/AVFAudio;
+                    CoreBluetooth = ../../src/Frameworks/CoreBluetooth;
+                    CoreImage = ../../src/Frameworks/CoreImage;
+                    CoreMediaIO = ../../src/Frameworks/CoreMediaIO;
+                    PDUSBVideo = ../../src/Kernel/Extensions/PDUSBVideo;
+                    CoreML = ../../src/Frameworks/CoreML;
+                    CoreSpotlight = ../../src/Frameworks/CoreSpotlight;
+                    Intents = ../../src/Frameworks/Intents;
+                    Photos = ../../src/Frameworks/Photos;
+                    QTKit = ../../src/Frameworks/QTKit;
+                    GLKit = ../../src/Frameworks/GLKit;
+                    CloudKit = ../../src/Frameworks/CloudKit;
+                    Contacts = ../../src/Frameworks/Contacts;
+                    MetricKit = ../../src/Frameworks/MetricKit;
+                    Speech = ../../src/Frameworks/Speech;
+                    CallKit = ../../src/Frameworks/CallKit;
+                    ScriptingBridge = ../../src/Frameworks/ScriptingBridge;
+                    AVKit = ../../src/Frameworks/AVKit;
+                    PDFKit = ../../src/Frameworks/PDFKit;
+                    SpriteKit = ../../src/Frameworks/SpriteKit;
+                    CoreWLAN = ../../src/Frameworks/CoreWLAN;
+                    CryptoTokenKit = ../../src/Frameworks/CryptoTokenKit;
+                    MediaAccessibility = ../../src/Frameworks/MediaAccessibility;
+                    ImageCaptureCore = ../../src/Frameworks/ImageCaptureCore;
+                    Network = ../../src/Frameworks/Network;
+                    PCSC = ../../src/Frameworks/PCSC;
+                    Quartz = ../../src/Frameworks/Quartz;
+                    OSAKit = ../../src/Frameworks/OSAKit;
+                    ExceptionHandling = ../../src/Frameworks/ExceptionHandling;
+                    JavaRuntimeSupport = ../../src/Frameworks/JavaRuntimeSupport;
+                    QuickLookThumbnailing = ../../src/Frameworks/QuickLookThumbnailing;
+                    OpenDirectory = ../../src/Frameworks/OpenDirectory;
+                    SafariServices = ../../src/Frameworks/SafariServices;
+                    SecurityInterface = ../../src/Frameworks/SecurityInterface;
+                    QuickLookUI = ../../src/Frameworks/QuickLookUI;
+                    StoreKit = ../../src/Frameworks/StoreKit;
+                    WidgetKit = ../../src/Frameworks/WidgetKit;
+                    LocalAuthenticationEmbeddedUI = ../../src/Frameworks/LocalAuthenticationEmbeddedUI;
+                    SkyLight = ../../src/Frameworks/SkyLight;
+                    CoreAnalytics = ../../src/Frameworks/CoreAnalytics;
+                    RecapPerformanceTesting = ../../src/Frameworks/RecapPerformanceTesting;
                   };
   };
   appkit = callPackage ../pkgs/apple/appkit.nix {
     src = ../../src/Frameworks/AppKit;
     appleSdk = pkgs.appleSdk;
+    fetchFromGitHub = pkgs.fetchFromGitHub;
+    librsvg = pkgs.librsvg;
+  };
+  # dev only, AppKit's compile and link commands and the bundle pd-rebuild replays them from inside a VM
+  appkit-rebuild-recipe = (appkitRebuild self).recipe;
+  appkit-dev-bundle = (appkitRebuild self).devBundle;
+  asset-catalog-test = callPackage ../pkgs/apple/asset-catalog-test.nix {
+    src = ../../tests/asset-catalog;
+    inherit (pkgs) lzfse zlib;
   };
   applicationservices = callPackage ../pkgs/apple/applicationservices.nix {
     src = ../../src/Frameworks/ApplicationServices;
@@ -71,12 +140,71 @@
   argon-gfx-test = callPackage ../pkgs/apple/argon-gfx-test.nix {
     src = ../../tests/argon-gfx;
   };
+  layerwin-test = callPackage ../pkgs/apple/layerwin-test.nix {
+    src = ../../tests/layerwin;
+  };
+  scroller-test = callPackage ../pkgs/apple/scroller-test.nix {
+    src = ../../tests/scroller;
+  };
+  xpcrole-test = callPackage ../pkgs/apple/xpcrole-test.nix {
+    src = ../../tests/xpcrole;
+  };
+  appinstall-test = callPackage ../pkgs/apple/appinstall-test.nix {
+    src = ../../tests/appinstall;
+  };
+  textwrap-test = callPackage ../pkgs/apple/textwrap-test.nix {
+    src = ../../tests/textwrap;
+  };
+  dashstroke-test = callPackage ../pkgs/apple/dashstroke-test.nix {
+    src = ../../tests/dashstroke;
+  };
+  imagefocus-test = callPackage ../pkgs/apple/imagefocus-test.nix {
+    src = ../../tests/imagefocus;
+  };
+  librosetta = callPackage ../pkgs/apple/librosetta.nix {
+    src = ../../src/Libraries/libRosetta;
+  };
+  libmobilegestalt = callPackage ../pkgs/apple/libmobilegestalt.nix {
+    src = ../../src/Libraries/libMobileGestalt;
+  };
+  applesysteminfo = callPackage ../pkgs/apple/applesysteminfo.nix {
+    src = ../../src/Frameworks/AppleSystemInfo;
+  };
+  mobileasset = callPackage ../pkgs/apple/mobileasset.nix {
+    src = ../../src/Frameworks/MobileAsset;
+  };
+  mobiledevice = callPackage ../pkgs/apple/mobiledevice.nix {
+    src = ../../src/Frameworks/MobileDevice;
+  };
+  automationmode = callPackage ../pkgs/apple/automationmode.nix {
+    src = ../../src/Frameworks/AutomationMode;
+  };
+  packagekit = callPackage ../pkgs/apple/packagekit.nix {
+    src = ../../src/Frameworks/PackageKit;
+  };
+  buttonmetrics-test = callPackage ../pkgs/apple/buttonmetrics-test.nix {
+    src = ../../tests/buttonmetrics;
+  };
   asmjit-test = callPackage ../pkgs/apple/asmjit-test.nix {
     appleSdk = pkgs.appleSdk;
   };
+  fluidSoundfont = callPackage ../pkgs/base/fluid-soundfont.nix { };
   audiotoolbox = callPackage ../pkgs/apple/audiotoolbox.nix {
+    ffmpegHeaders = pkgs.ffmpeg.dev;
     src = ../../src/Frameworks/AudioToolbox;
     coreAudioSrc = ../../src/Frameworks/CoreAudio;
+  };
+  javascriptcore = callPackage ../pkgs/apple/javascriptcore.nix {
+    src = ../../src/Frameworks/JavaScriptCore;
+    quickjsSrc = ../../src/ThirdParty/quickjs;
+    appleSdk = pkgs.appleSdk;
+  };
+  openal = callPackage ../pkgs/apple/openal.nix {
+    openal = pkgs.openal;
+    ioAudioTypes = ../../src/Kernel/Extensions/IOAudioFamily/IOAudioTypes.h;
+    cmake = pkgs.cmake;
+    ninja = pkgs.ninja;
+    appleSdk = pkgs.appleSdk;
   };
   autoconf = callPackage ../pkgs/base/autoconf.nix {
     autoconf = pkgs.autoconf;
@@ -96,6 +224,228 @@
     bzip2 = pkgs.bzip2;
     appleSdk = pkgs.appleSdk;
   };
+  libbz2Dylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libbz2-dylib";
+    inherit (pkgs.bzip2) version;
+    static = self.bzip2;
+    archive = "libbz2.a";
+    installName = "/usr/lib/libbz2.1.0.dylib";
+    currentVersion = "1.0.8";
+    links = [ "libbz2.dylib" ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libsqlite3Dylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libsqlite3-dylib";
+    version = pkgs.sqlite.version;
+    static = self.sqlite;
+    archive = "libsqlite3.a";
+    installName = "/usr/lib/libsqlite3.dylib";
+    compatVersion = "9.0.0";
+    currentVersion = "9.6.0";
+    links = [  ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libffiDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libffi-dylib";
+    version = pkgs.libffiReal.version;
+    static = self.libffi;
+    archive = "libffi.a";
+    installName = "/usr/lib/libffi.dylib";
+    compatVersion = "1.0.0";
+    currentVersion = "1.0.0";
+    links = [  ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libncursesDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libncurses-dylib";
+    version = pkgs.ncurses.version;
+    static = self.ncurses;
+    archive = "libncursesw.a";
+    installName = "/usr/lib/libncurses.5.4.dylib";
+    compatVersion = "5.4.0";
+    currentVersion = "5.4.0";
+    links = [ "libncurses.dylib" ];
+    aliasSuffix = "$NCURSES60";
+    appleSdk = pkgs.appleSdk;
+  };
+  libpanelDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libpanel-dylib";
+    version = pkgs.ncurses.version;
+    static = self.ncurses;
+    archive = "libpanelw.a";
+    installName = "/usr/lib/libpanel.5.4.dylib";
+    compatVersion = "5.4.0";
+    currentVersion = "5.4.0";
+    links = [ "libpanel.dylib" ];
+    needs = [ { dir = "${self.libncursesDylib}/usr/lib"; name = "ncurses"; } ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libformDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libform-dylib";
+    version = pkgs.ncurses.version;
+    static = self.ncurses;
+    archive = "libformw.a";
+    installName = "/usr/lib/libform.5.4.dylib";
+    compatVersion = "5.4.0";
+    currentVersion = "5.4.0";
+    links = [ "libform.dylib" ];
+    needs = [ { dir = "${self.libncursesDylib}/usr/lib"; name = "ncurses"; } ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libutilDylib = callPackage ../pkgs/base/libutil-dylib.nix {
+    src = ../../src/Userspace/gpt/compat;
+    appleSdk = pkgs.appleSdk;
+  };
+  liblzmaDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-liblzma-dylib";
+    version = pkgs.xz.version;
+    static = self.xz;
+    archive = "liblzma.a";
+    installName = "/usr/lib/liblzma.5.dylib";
+    compatVersion = "6.0.0";
+    currentVersion = "6.3.0";
+    links = [ "liblzma.dylib" ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libxml2Dylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libxml2-dylib";
+    version = pkgs.libxml2.version;
+    static = self.libxml2;
+    archive = "libxml2.a";
+    installName = "/usr/lib/libxml2.2.dylib";
+    compatVersion = "10.0.0";
+    currentVersion = "10.9.0";
+    links = [ "libxml2.dylib" ];
+    appleSdk = pkgs.appleSdk;
+  };
+  pcreStatic = callPackage ../pkgs/x11/xorg-cross-lib.nix {
+    pname = "puredarwin-pcre";
+    version = pkgs.pcre.version;
+    src = pkgs.pcre.src;
+    configureFlags = [ "--enable-utf8" "--enable-unicode-properties" "--disable-cpp" ];
+    appleSdk = pkgs.appleSdk;
+    gnumake = pkgs.gnumake;
+    perl = pkgs.perl;
+  };
+  libpcreDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libpcre-dylib";
+    version = pkgs.pcre.version;
+    static = self.pcreStatic;
+    archive = "libpcre.a";
+    installName = "/usr/lib/libpcre.0.dylib";
+    compatVersion = "1.0.0";
+    currentVersion = "1.1.0";
+    links = [ "libpcre.dylib" ];
+    appleSdk = pkgs.appleSdk;
+  };
+  # LibreSSL 3.3.6 is what macOS ships at libcrypto.46 and libssl.48, its openssl and other tools use the
+  # interfaces later releases dropped
+  libresslStatic = callPackage ../pkgs/x11/xorg-cross-lib.nix {
+    pname = "puredarwin-libressl";
+    version = "3.3.6";
+    src = pkgs.fetchurl {
+      url = "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-3.3.6.tar.gz";
+      hash = "sha256-PyiEk2XhGQ2yuvkBT/loYBLCWxym34s6CF94niT+S5o=";
+    };
+    configureFlags = [ "--disable-tests" "--disable-hardening" ];
+    appleSdk = pkgs.appleSdk;
+    gnumake = pkgs.gnumake;
+    perl = pkgs.perl;
+  };
+  libcryptoDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libcrypto-dylib";
+    version = "3.3.6";
+    static = self.libresslStatic;
+    archive = "libcrypto.a";
+    installName = "/usr/lib/libcrypto.46.dylib";
+    compatVersion = "47.0.0";
+    currentVersion = "47.2.0";
+    links = [ "libcrypto.dylib" ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libsslDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libssl-dylib";
+    version = "3.3.6";
+    static = self.libresslStatic;
+    archive = "libssl.a";
+    installName = "/usr/lib/libssl.48.dylib";
+    compatVersion = "49.0.0";
+    currentVersion = "49.2.0";
+    links = [ "libssl.dylib" ];
+    needs = [ { dir = "${self.libcryptoDylib}/usr/lib"; name = "crypto"; } ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libeditStatic = callPackage ../pkgs/x11/xorg-cross-lib.nix {
+    pname = "puredarwin-libedit-static";
+    inherit (pkgs.libedit) version src;
+    deps = [ self.ncurses ];
+    configureFlags = [ "--disable-examples" "--disable-nls" ];
+    preConfigureExtra = ''export CFLAGS="$CFLAGS -I${self.ncurses}/include/ncursesw"'';
+    appleSdk = pkgs.appleSdk;
+    gnumake = pkgs.gnumake;
+    perl = pkgs.perl;
+  };
+  libeditDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libedit-dylib";
+    inherit (pkgs.libedit) version;
+    static = self.libeditStatic;
+    archive = "libedit.a";
+    installName = "/usr/lib/libedit.3.dylib";
+    compatVersion = "2.0.0";
+    currentVersion = "3.0.0";
+    links = [ "libedit.dylib" ];
+    needs = [ { dir = "${self.libncursesDylib}/usr/lib"; name = "ncurses"; } ];
+    appleSdk = pkgs.appleSdk;
+  };
+  libxarStatic = callPackage ../pkgs/x11/xorg-cross-lib.nix {
+    pname = "puredarwin-xar-static";
+    inherit (pkgs.xar) version;
+    # the library lives in the xar/ subdirectory of the Apple xar source, patched as nixpkgs does
+    src = pkgs.runCommand "xar-src-${pkgs.xar.version}" { } ''
+      cp -R ${pkgs.applyPatches { inherit (pkgs.xar) src patches; patchFlags = [ "-p1" ]; }}/xar $out
+      chmod -R u+w $out
+    '';
+    deps = [ self.libxml2 self.openssl self.zlib self.bzip2 ];
+    nativeDeps = [ pkgs.autoconf pkgs.automake pkgs.libtool ];
+    configureFlags = [ "--without-lzma" ];
+    preConfigureExtra = ''
+      autoreconf -fi
+      # its configure resets CFLAGS, so the include paths go through the compiler wrapper
+      sed -i 's|-Qunused-arguments|-Qunused-arguments -DHAVE_GETATTRLIST -DHAVE_SETATTRLIST -include unistd.h -I${self.libxml2}/include/libxml2 -I${self.openssl}/include -I${self.zlib}/include -I${self.bzip2}/include|' .pd-cc/cc
+    '';
+    # the command's object and the licence, for the xar command linked against the dylib
+    postInstallExtra = ''
+      install -Dm644 src/xar.o $out/share/xar/xar.o
+      install -Dm644 LICENSE $out/share/xar/LICENSE
+    '';
+    appleSdk = pkgs.appleSdk;
+    gnumake = pkgs.gnumake;
+    perl = pkgs.perl;
+  };
+  xarTool = callPackage ../pkgs/base/xar-tool.nix {
+    inherit (pkgs.xar) version;
+    xarStatic = self.libxarStatic;
+    xarDylib = self.libxarDylib;
+    appleSdk = pkgs.appleSdk;
+  };
+  libxarDylib = callPackage ../pkgs/base/dylib-from-static.nix {
+    pname = "puredarwin-libxar-dylib";
+    inherit (pkgs.xar) version;
+    static = self.libxarStatic;
+    archive = "libxar.a";
+    installName = "/usr/lib/libxar.1.dylib";
+    currentVersion = "1.0.0";
+    links = [ "libxar.dylib" ];
+    # libxml2 and the digests are linked in statically, only the xar API is exported
+    exported = [ "_xar_*" ];
+    needs = [
+      { dir = "${self.libxml2}/lib"; name = "xml2"; }
+      { dir = "${self.openssl}/lib"; name = "crypto"; }
+      { dir = "${self.libzDylib}/usr/lib"; name = "z"; }
+      { dir = "${self.libbz2Dylib}/usr/lib"; name = "bz2"; }
+    ];
+    appleSdk = pkgs.appleSdk;
+  };
   cabextract = callPackage ../pkgs/base/cabextract.nix {
     cabextract = pkgs.cabextract;
     appleSdk = pkgs.appleSdk;
@@ -109,6 +459,10 @@
     appleSdk = pkgs.appleSdk;
     librsvg = pkgs.librsvg;
   };
+  camtest = callPackage ../pkgs/apps/camtest.nix {
+    src = ../../src/Tools/camtest;
+    appleSdk = pkgs.appleSdk;
+  };
   carbon = callPackage ../pkgs/apple/carbon.nix {
     src = ../../src/Frameworks/Carbon;
   };
@@ -119,6 +473,9 @@
   cg-ff-tests = callPackage ../pkgs/apple/cg-ff-tests.nix {
     src = ../../tests/cg-ff;
   };
+  o2gles-tests = callPackage ../pkgs/apple/o2gles-tests.nix {
+    src = ../../tests/o2gles;
+  };
   cg-screen-demo = callPackage ../pkgs/apps/cg-screen-demo.nix {
     src = ../../src/Userspace/cg-screen-demo;
     appleSdk = pkgs.appleSdk;
@@ -127,6 +484,8 @@
     src = ../../src/Frameworks/Cocoa;
   };
   coreaudiod = callPackage ../pkgs/apple/coreaudiod.nix { };
+  crashreporterd = callPackage ../pkgs/apple/crashreporterd.nix { };
+  crashtest = callPackage ../pkgs/apple/crashtest.nix { };
   coredata = callPackage ../pkgs/apple/coredata.nix {
     src = ../../src/Frameworks/CoreData;
     appleSdk = pkgs.appleSdk;
@@ -164,6 +523,7 @@
   };
   dock = callPackage ../pkgs/apps/dock.nix {
     librsvg = pkgs.librsvg;
+    desktopPictures = pkgs.callPackage ../pkgs/apps/desktop-pictures.nix { };
     libjpeg = pkgs.libjpeg;
     src = ../../src/Userspace/Dock;
     appleSdk = pkgs.appleSdk;
@@ -228,6 +588,7 @@
   fex-wow64 = callPackage ../pkgs/apps/fex-wow64.nix {
     mingwAarch64Cc = self.mingwAarch64.cc;
     mingwAarch64Pthreads = self.mingwAarch64.pthreads;
+    mingwArm64ecSysroot = self.mingwAarch64.arm64ecSysroot;
       cmake = pkgs.cmake;
     ninja = pkgs.ninja;
   };
@@ -256,7 +617,10 @@
       meson = pkgs.meson;
     ninja = pkgs.ninja;
   };
-  framework-compat = callPackage ../pkgs/apple/framework-compat.nix { };
+  framework-compat = callPackage ../pkgs/apple/framework-compat.nix {
+    compatSrc = ../../src/Libraries/FrameworkCompat;
+  };
+  tcl = callPackage ../pkgs/apple/tcl.nix { };
   frameworks-ff-tests = callPackage ../pkgs/apple/frameworks-ff-tests.nix {
     src = ../../tests/frameworks-ff;
   };
@@ -322,6 +686,11 @@
     icuSrc = pkgs.icu.src;
     appleSdk = pkgs.appleSdk;
     compilerRt = null;
+  };
+  appinstall = callPackage ../pkgs/apps/appinstall.nix {
+    src = ../../src/Userspace/AppInstall;
+    appleSdk = pkgs.appleSdk;
+    fetchFromGitHub = pkgs.fetchFromGitHub;
   };
   installer = callPackage ../pkgs/apps/installer.nix {
     src = ../../src/Userspace/Installer;
@@ -645,6 +1014,7 @@
     guestPrefix = true;
     shared = true;
     pname = "puredarwin-libcroco";
+    license = lib.licenses.lgpl2Plus;
     version = "0.6.13";
     src = pkgs.fetchurl {
                     url = "https://download.gnome.org/sources/libcroco/0.6/libcroco-0.6.13.tar.xz";
@@ -656,6 +1026,36 @@
     gnumake = pkgs.gnumake;
     perl = pkgs.perl;
   };
+  libxcselect = callPackage ../pkgs/apple/libxcselect.nix {
+    src = ../../src/Libraries/libxcselect;
+    appleSdk = pkgs.appleSdk;
+  };
+  # PureDarwin's own SDK where the Command Line Tools keep theirs, for xcrun and clang in the guest
+  cltSdk = let v = import ../version.nix; in pkgs.runCommand "puredarwin-clt-sdk-${v.version}" {
+    meta.license = [ lib.licenses.mpl20 lib.licenses.bsd2 lib.licenses.apple-psl20 ];
+  } ''
+    sdks=$out/Library/Developer/CommandLineTools/SDKs
+    mkdir -p $sdks
+    cp -RL --no-preserve=mode ${pkgs.appleSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk $sdks/MacOSX${v.version}.sdk
+    ln -s MacOSX${v.version}.sdk $sdks/MacOSX.sdk
+    # the guest's ld64 reads no .tbd stubs (it is built without libtapi), so next to each stub goes a link to
+    # the library it stands for, which is in the system the SDK is installed on. usr/lib/system is where
+    # libSystem's re-exports are looked up
+    sdk=$sdks/MacOSX${v.version}.sdk
+    for t in $(find $sdk -name '*.tbd'); do
+      target=$(sed -n "s/^install-name: *'\(.*\)'.*/\1/p" $t | head -n 1)
+      test -n "$target"
+      case $t in
+        *.framework/*) ln -s "$target" "''${t%.tbd}" ;;
+        *) ln -s "$target" "''${t%.tbd}.dylib" ;;
+      esac
+    done
+    rm -rf $sdk/usr/lib/system
+    ln -s /usr/lib/system $sdk/usr/lib/system
+    cat > $sdks/MacOSX${v.version}.sdk/SDKSettings.json <<EOF
+    {"CanonicalName":"macosx${v.version}","DisplayName":"macOS ${v.version}","Version":"${v.version}","MaximumDeploymentTarget":"${v.version}.99","DefaultDeploymentTarget":"${v.version}","IsBaseSDK":"YES","ProductBuildVersion":"${v.build}"}
+    EOF
+  '';
   libcxxDylib = callPackage ../pkgs/apple/libcxx-dylib.nix {
     src = self.libcxxDylibSource;
     appleSdk = pkgs.appleSdk;
@@ -670,6 +1070,9 @@
   libdrmVirtgpu = callPackage ../pkgs/gpu/libdrm-virtgpu.nix {
     libdrmSrc = pkgs.libdrm.src;
     vulkanHeaders = pkgs.vulkan-headers;
+  };
+  vdrmsmoke = callPackage ../pkgs/gpu/vdrmsmoke.nix {
+    libdrmSrc = pkgs.libdrm.src;
   };
   libelf = callPackage ../pkgs/gpu/elftoolchain-libelf.nix {
     appleSdk = pkgs.appleSdk;
@@ -856,9 +1259,22 @@
     bison = pkgs.bison;
     flex = pkgs.flex;
   };
+  # pdaccounts.c as /usr/lib/libpdaccounts.dylib, the dslocal password check sshd shares with loginwindow
+  libpdaccounts = callPackage ../pkgs/apps/libpdaccounts.nix {
+    src = ../../src/Userspace/loginwindow;
+    appleSdk = pkgs.appleSdk;
+  };
   loginwindow = callPackage ../pkgs/apps/loginwindow.nix {
     src = ../../src/Userspace/loginwindow;
     appleSdk = pkgs.appleSdk;
+  };
+  # the fingerprint service and its reader backends, tested on the build host
+  fingerprintd = callPackage ../pkgs/apps/fingerprintd.nix {
+    src = ../../src/Userspace/fingerprintd;
+    appleSdk = pkgs.appleSdk;
+    ldid = pkgs.ldid;
+    openssl = pkgs.openssl;
+    clang = pkgs.clang;
   };
   menubar = callPackage ../pkgs/apps/menubar.nix {
     librsvg = pkgs.librsvg;
@@ -882,11 +1298,29 @@
   mslc-pd = callPackage ../pkgs/gpu/mslc-pd.nix {
     clangHeaders = pkgs.llvmPackages_21.clang-unwrapped;
   };
+  sudo = callPackage ../pkgs/base/sudo.nix {
+    sudo = pkgs.sudo;
+    appleSdk = pkgs.appleSdk;
+  };
+  stty = callPackage ../pkgs/base/stty.nix {
+    appleSdk = pkgs.appleSdk;
+  };
+  less = callPackage ../pkgs/base/less.nix {
+    less = pkgs.less;
+    appleSdk = pkgs.appleSdk;
+  };
+  vim = callPackage ../pkgs/base/vim.nix {
+    vim = pkgs.vim;
+    appleSdk = pkgs.appleSdk;
+  };
   nano = callPackage ../pkgs/base/nano.nix {
     nano = pkgs.nano;
     appleSdk = pkgs.appleSdk;
   };
+  # libdrm null on purpose: callPackage would fill it from scope and give the default build the drm backend,
+  # only neuwldDrm and neuswcDrm below are meant to have it
   neuwld = callPackage ../pkgs/wayland/neuwld.nix {
+    libdrm = null;
     freetype = self.freetype2;
     mesaNox = self.mesa;
     src = ../../src/ThirdParty/neuwld;
@@ -894,10 +1328,14 @@
       meson = pkgs.meson;
     ninja = pkgs.ninja;
   };
+  # neuwld and neuswc on a kms node (PDDRMvirtio's card0) through PD's libdrm
+  neuwldDrm = self.neuwld.override { libdrm = self.libdrm; };
+  neuswcDrm = self.neuswc.override { libdrm = self.libdrm; neuwld = self.neuwldDrm; };
   nvidia580 = callPackage ../pkgs/gpu/nvidia-580.nix { };
   nvidiaDrmSrc = callPackage ../pkgs/gpu/nvidia-drm-src.nix { };
   nvidiaUvmSrc = callPackage ../pkgs/gpu/nvidia-uvm-src.nix { };
   nvidiaLinuxRoot = callPackage ../pkgs/gpu/nvidia-linux-root.nix {
+    linuxPkgs = pkgs;
     libxcb = pkgs.libxcb;
       vulkan-tools = pkgs.vulkan-tools;
     virglrenderer = pkgs.virglrenderer.overrideAttrs (o: {
@@ -985,6 +1423,10 @@
   };
   python = callPackage ../pkgs/base/python.nix {
     python3 = pkgs.python3;
+    # _ssl and _hashlib refuse an OpenSSL built without OPENSSL_THREADS
+    openssl = self.opensslThreads;
+    libedit = self.libeditStatic;
+    systemConfigurationInclude = ../../src/Libraries/SystemConfiguration/include;
     appleSdk = pkgs.appleSdk;
     gnumake = pkgs.gnumake;
   };
@@ -995,6 +1437,7 @@
   security = callPackage ../pkgs/apple/security.nix {
     mkPureDarwinBuild = self.mkPureDarwin;
     openssl = self.opensslThreadsBuild;
+    perl = pkgs.perl;
     src = self.securitySource;
   };
   settings = callPackage ../pkgs/apps/settings.nix {
@@ -1042,9 +1485,72 @@
     objcApinotes = ../../src/Libraries/objc4/runtime/Module/ObjectiveC.apinotes;
     dispatchModulemap = ../../src/Libraries/libSystem/libdispatch/dispatch/darwin/module.modulemap;
     cfModulemap = ../../src/Frameworks/CoreFoundation/Base.subproj/module.modulemap;
+    combineSrc = ../../src/Frameworks/Combine;
     appleSdk = pkgs.appleSdk;
       cmake = pkgs.cmake;
     ninja = pkgs.ninja;
+  };
+  swiftFoundation = callPackage ../pkgs/apple/swift-foundation.nix {
+    cmake = pkgs.cmake;
+    ninja = pkgs.ninja;
+    python3 = pkgs.python3;
+  };
+  swiftTests = callPackage ../pkgs/apple/swift-tests.nix {
+    testSrc = ../../src/Tests/Swift;
+  };
+  swiftuiSamples = callPackage ../pkgs/apple/swiftui-samples.nix {
+    testSrc = ../../src/Tests/SwiftUI;
+  };
+  swiftSysroot = callPackage ../pkgs/apple/swift-sysroot.nix {
+    supplementalSrc = ../../src/Libraries/SwiftSupplemental;
+    python3 = pkgs.python3;
+    overlaySrc = ../../src/Libraries/SwiftOverlays;
+    objcApinotes = ../../src/Libraries/objc4/runtime/Module/ObjectiveC.apinotes;
+    dispatchModulemap = ../../src/Libraries/libSystem/libdispatch/dispatch/darwin/module.modulemap;
+    cfModulemap = ../../src/Frameworks/CoreFoundation/Base.subproj/module.modulemap;
+    appleSdk = pkgs.appleSdk;
+  };
+  # the tz database CoreFoundation reads time zones from
+  tzdata = pkgs.runCommand "puredarwin-tzdata" { meta.license = pkgs.tzdata.meta.license; } ''
+    # CoreFoundation looks in /var/db/timezone, /usr/share/zoneinfo is the old name
+    mkdir -p $out/var/db/timezone $out/usr/share
+    cp -r ${pkgs.tzdata}/share/zoneinfo $out/var/db/timezone/zoneinfo
+    ln -s ../../var/db/timezone/zoneinfo $out/usr/share/zoneinfo
+  '';
+  swiftFrameworks = callPackage ../pkgs/apple/swift-frameworks.nix {
+    overlaySrc = ../../src/Libraries/SwiftOverlays;
+    supplementalSrc = ../../src/Libraries/SwiftSupplemental;
+    frameworksSrc = ../../src/Libraries/SwiftFrameworks;
+    python3 = pkgs.python3;
+    mesa = self.mesaNox;
+  };
+  swiftFoundationOverlay = callPackage ../pkgs/apple/swift-foundation-overlay.nix {
+    overlaySrc = ../../src/Libraries/SwiftOverlays;
+    foundationSrc = ../../src/Libraries/SwiftFoundation;
+    patch = pkgs.gnupatch;
+  };
+  swiftSystem = callPackage ../pkgs/apple/swift-system.nix { };
+  swiftAppObjects = callPackage ../pkgs/apple/swift-app-objects.nix {
+    srcs = {
+      Network = ../../src/Frameworks/Network;
+      StoreKit = ../../src/Frameworks/StoreKit;
+      WidgetKit = ../../src/Frameworks/WidgetKit;
+    };
+  };
+  cryptokit = callPackage ../pkgs/apple/cryptokit.nix {
+    src = ../../src/Frameworks/CryptoKit;
+  };
+  appintents = callPackage ../pkgs/apple/appintents.nix {
+    src = ../../src/Frameworks/AppIntents;
+  };
+  swiftui = callPackage ../pkgs/apple/swiftui.nix {
+    src = ../../src/Frameworks/SwiftUI;
+    mesa = self.mesaNox;
+  };
+  swiftSupplemental = callPackage ../pkgs/apple/swift-supplemental.nix {
+    overlaySrc = ../../src/Libraries/SwiftOverlays;
+    supplementalSrc = ../../src/Libraries/SwiftSupplemental;
+    python3 = pkgs.python3;
   };
   system-information = callPackage ../pkgs/apps/system-information.nix {
     src = ../../src/Userspace/SystemInformation;
@@ -1285,6 +1791,53 @@
     appleSdk = pkgs.appleSdk;
     gnumake = pkgs.gnumake;
   };
+  # the ThinkPad X13s's device tree, which xnu-loader reads as EFI/BOOT/board.dtb, so the X13s image boots as is
+  # the X13s tree xnu-loader reads from EFI/BOOT/board.dtb, with the fixups its dtb-sc8280xp-x13s makes:
+  # 0x7ff00002 is the loader's /arm-io/gic (one interrupt cell, the GIC INTID), so the devices PD drives
+  # take their interrupts from it
+  dtbSc8280xpX13s = let
+    tlmm = "/soc@0/pinctrl@f100000";
+    i2c21 = "/soc@0/geniqup@8c0000/i2c@894000";
+    i2c4 = "/soc@0/geniqup@9c0000/i2c@990000";        # touchscreen
+    i2c11 = "/soc@0/geniqup@ac0000/i2c@a8c000";       # pm8008
+    usb2 = "/soc@0/usb@a4f8800/usb@a400000";          # the multiport controller's core
+    usb0 = "/soc@0/usb@a6f8800/usb@a600000";
+    usb1 = "/soc@0/usb@a8f8800/usb@a800000";
+    gpu = "/soc@0/gpu@3d00000";
+    gmu = "/soc@0/gmu@3d6a000";
+    gpusmmu = "/soc@0/iommu@3da0000";
+    pcie4 = "/soc@0/pcie@1c00000";                    # the WCN6855 wifi
+    gic = { type = "x"; value = "0x7ff00002"; };
+    irq = node: value: [ (gic // { inherit node; prop = "interrupt-parent"; }) { inherit node value; prop = "interrupts"; type = "u"; } ];
+  in callPackage ../pkgs/boot/linux-dtb.nix {
+    linuxSrc = self.linux614Src;
+    dts = "qcom/sc8280xp-lenovo-thinkpad-x13s.dts";
+    xz = pkgs.xz;
+    fixups = [
+      # PDQcomTLMM counts pins from ngpios, the tree says it with gpio-ranges
+      { node = tlmm; prop = "ngpios"; type = "u"; value = "230"; }
+    ]
+    ++ irq tlmm "240"                 # SPI 208
+    ++ irq i2c21 "619"                # SPI 587
+    ++ irq i2c4 "637"                 # SPI 605
+    ++ irq i2c11 "388"                # SPI 356
+    ++ irq usb2 "165"                 # SPI 133
+    ++ irq usb0 "835"                 # SPI 803
+    ++ irq usb1 "842"                 # SPI 810
+    # PDDRMmsm's a690 (src/Kernel/Extensions/PDDRMmsm/spec/a690-sc8280xp-bringup.md section 2)
+    ++ irq gpu "332"                  # SPI 300
+    ++ irq gmu [ "336" "337" ]        # SPI 304 hfi, 305 gmu
+    # 2 global SPIs 672-673, then the 12 context SPIs 678-689
+    ++ irq gpusmmu ([ "704" "705" ] ++ map toString (pkgs.lib.range 710 721))
+    ++ [
+      # probing pcie3a (the wwan slot) reset the machine right after its root port was read
+      { node = "/soc@0/pcie@1c10000"; prop = "status"; value = "disabled"; }
+    ]
+    # PDDesignWarePCI's iMSI for the WCN6855: msi0-3 (SPI 141-144) as GIC INTIDs, and 64MiB below 4GiB for
+    # its 32-bit dma, which the loader allocates at boot (puredarwin,dma32)
+    ++ irq pcie4 [ "173" "174" "175" "176" ]
+    ++ [ { node = pcie4; prop = "puredarwin,dma32-size"; type = "x"; value = "0x4000000"; } ];
+  };
   dtbTegra210P2371_2180 = callPackage ../pkgs/boot/linux-dtb.nix {
     linuxSrc = self.linux614Src;
     dts = "nvidia/tegra210-p2371-2180.dts";
@@ -1396,12 +1949,9 @@
     inherit (pkgs) cmake ninja pkg-config;
     appleSdk = pkgs.appleSdk;
   };
-  libcss = callPackage ../pkgs/apps/libcss.nix {
-    inherit (pkgs) libcss perl python3;
-    appleSdk = pkgs.appleSdk;
-  };
   libcurl = callPackage ../pkgs/base/libcurl-dylib.nix {
     inherit (pkgs) curl;
+    openssl = self.opensslThreads;
     appleSdk = pkgs.appleSdk;
     autoconf = pkgs.autoconf;
     automake = pkgs.automake;
@@ -1414,10 +1964,6 @@
     appleSdk = pkgs.appleSdk;
     meson = pkgs.meson;
     ninja = pkgs.ninja;
-  };
-  libdom = callPackage ../pkgs/apps/libdom.nix {
-    inherit (pkgs) libdom;
-    appleSdk = pkgs.appleSdk;
   };
   libdrm = callPackage ../pkgs/x11/libdrm.nix {
     puredarwinSource = ../../src/Libraries/libdrm;
@@ -1465,28 +2011,8 @@
     gnumake = pkgs.gnumake;
     perl = pkgs.perl;
   };
-  libhubbub = callPackage ../pkgs/apps/libhubbub.nix {
-    inherit (pkgs) libhubbub perl gperf gnused;
-    appleSdk = pkgs.appleSdk;
-  };
   libjpeg = callPackage ../pkgs/base/libjpeg-turbo.nix {
     inherit (pkgs) libjpeg_turbo cmake ninja;
-    appleSdk = pkgs.appleSdk;
-  };
-  libnsbmp = callPackage ../pkgs/apps/libnsbmp.nix {
-    inherit (pkgs) libnsbmp;
-    appleSdk = pkgs.appleSdk;
-  };
-  libnsgif = callPackage ../pkgs/apps/libnsgif.nix {
-    inherit (pkgs) libnsgif;
-    appleSdk = pkgs.appleSdk;
-  };
-  libnsutils = callPackage ../pkgs/apps/libnsutils.nix {
-    inherit (pkgs) libnsutils;
-    appleSdk = pkgs.appleSdk;
-  };
-  libparserutils = callPackage ../pkgs/apps/libparserutils.nix {
-    inherit (pkgs) libparserutils perl;
     appleSdk = pkgs.appleSdk;
   };
   libpng = callPackage ../pkgs/gtk/libpng.nix {
@@ -1525,10 +2051,6 @@
   };
   libutf8proc = callPackage ../pkgs/base/libutf8proc.nix {
     inherit (pkgs) libutf8proc;
-    appleSdk = pkgs.appleSdk;
-  };
-  libwapcaplet = callPackage ../pkgs/apps/libwapcaplet.nix {
-    inherit (pkgs) libwapcaplet;
     appleSdk = pkgs.appleSdk;
   };
   libwebp = callPackage ../pkgs/base/libwebp.nix {
@@ -1590,15 +2112,8 @@
     vulkanHeaders = pkgs.vulkan-headers;
     inherit (pkgs) spirv-headers glm stb xxd;
   };
-  netsurf = callPackage ../pkgs/apps/netsurf.nix {
-    glibNative = pkgs.glib.dev;
-    gdkPixbufNative = pkgs.gdk-pixbuf.dev;
-    inherit (pkgs) inetutils;
-    xorgproto = pkgs.xorgproto;
-    inherit (pkgs) perl pkg-config nsgenbind;
-    appleSdk = pkgs.appleSdk;
-  };
   neuswc = callPackage ../pkgs/wayland/neuswc.nix {
+    libdrm = null;
     pdwmSource = ../../src/Userspace/pdwm/pdwm.c;
     freetype = self.freetype2;
     mesaNox = self.mesa;
@@ -1713,6 +2228,16 @@
     meson = pkgs.meson;
     ninja = pkgs.ninja;
   };
+  # the minimal built-in browser, compiled against the same libraries webkitgtk was
+  web = callPackage ../pkgs/apps/web.nix {
+    src = ../../src/Userspace/Web;
+    icon = ../../src/Userspace/Dock/Resources/web.svg;
+    webkitgtk = self.webkitgtk;
+    deps = self.webkitgtk.buildInputs;
+    appleSdk = pkgs.appleSdk;
+    librsvg = pkgs.librsvg;
+    inherit (pkgs) pkg-config;
+  };
   webkitgtk = callPackage ../pkgs/apps/webkitgtk.nix {
     nativeMesonTools = self.nativeMesonToolsDir;
     glibNative = pkgs.glib.dev;
@@ -1738,6 +2263,7 @@
     appleSdk = pkgs.appleSdk;
   };
   wine = callPackage ../pkgs/apps/wine.nix {
+    linkStubs = self.frameworkLinkStubs;
     metalObjc = self.metalObjcPdNoxBuild;
     inherit (pkgs) perl;
     mingwGcc = pkgs.pkgsCross.mingwW64.buildPackages.gcc;
@@ -1930,7 +2456,31 @@
                 libXfixes = null; libXcursor = null; xorgproto = null;
               };
   harfbuzzNox = self.harfbuzz.override { cairo = self.cairoNox; };
-  libdrmAmdgpu = self.libdrm.override { amdgpu = true; nouveau = true; };
+  libdrmAmdgpu = self.libdrm.override { amdgpu = true; nouveau = true; radeon = true; };
+  sdl2 = callPackage ../pkgs/apps/sdl2.nix {
+    nativeMesonTools = self.nativeMesonToolsDir;
+    appleSdk = pkgs.appleSdk;
+    xkbcommon = self.xkbcommonNox;
+    mesa = self.mesaNox;
+    inherit (pkgs) fetchFromGitHub cmake ninja pkg-config;
+  };
+  ffmpeg = callPackage ../pkgs/apps/ffmpeg.nix {
+    nativeMesonTools = self.nativeMesonToolsDir;
+    appleSdk = pkgs.appleSdk;
+    libdrm = self.libdrmAmdgpu;
+    vulkanHeaders = pkgs.vulkan-headers;
+    src = pkgs.ffmpeg.src;
+    version = pkgs.ffmpeg.version;
+    inherit (pkgs) pkg-config nasm gnumake perl;
+  };
+  libva = callPackage ../pkgs/gpu/libva.nix {
+    nativeMesonTools = self.nativeMesonToolsDir;
+    appleSdk = pkgs.appleSdk;
+    libdrm = self.libdrmAmdgpu;
+    src = pkgs.libva-minimal.src;
+    version = pkgs.libva-minimal.version;
+    inherit (pkgs) meson ninja pkg-config;
+  };
   libepoxyNox = self.libepoxy.override {
                 withX11 = false;
                 mesa = self.mesaNox;
@@ -1948,6 +2498,7 @@
                 withAmdgpuDrm = true;
                 libdrmAmdgpu = self.libdrmAmdgpu;
                 libelf = self.libelf;
+                libva = self.libva;
               };
   mesaDemosNox = self.mesaDemos.override {
                 withX11 = false;
@@ -1963,6 +2514,7 @@
               withIntelDrm = true;
               withNouveauDrm = true;
               withVirgl = true;
+              virglDrm = true;
               mesaClcTools = pkgs.mesa.cross_tools;
             };
   mesaNox = self.mesaBuild.override {
@@ -1977,20 +2529,6 @@
               };
   metalPdNox = self.metal-pd.override { vulkanLoader = self.vulkanLoaderNox; };
   mpsNox = self.mps.override { metalObjc = self.metalObjcPdNox; };
-  netsurfNox = self.netsurf.override {
-                withX11 = false;
-                gtk3 = self.gtk3NoxBuild;
-                cairo = self.cairoNox;
-                cairoGobject = self.cairoGobjectNoxBuild;
-                pango = self.pangoNoxBuild;
-                harfbuzz = self.harfbuzzNoxBuild;
-                libepoxy = self.libepoxyNoxBuild;
-                dbus = self.dbusNox;
-                atspi2Core = self.atspi2CoreNoxBuild;
-                libX11 = null; libxcb = null; libXau = null; libXdmcp = null;
-                libXext = null; libXi = null; libXrender = null; libXrandr = null;
-                libXfixes = null; libXcursor = null; xorgproto = null;
-              };
   openglFrameworkNox = self.openglFrameworkBuild.override {
                 withX11 = false;
                 mesa = self.mesaNox;
@@ -2039,8 +2577,21 @@
                 withX11 = false;
                 libxcb = null; libXau = null; libXdmcp = null;
               };
+  # pd-selftest: system checks and app launches on the machine itself, compat.py's app runs on its local backend.
+  # Python only, the same files on every architecture
+  pd-selftest = pkgs.runCommand "puredarwin-pd-selftest" { meta.license = [ lib.licenses.mpl20 lib.licenses.bsd2 ]; } ''
+                d=$out/usr/share/pd-selftest
+                mkdir -p $d/compat $d/appsweep $d/selftest $out/usr/bin
+                cp ${../../tools/compat/compat.py} $d/compat/compat.py
+                cp ${../../tools/compat/compatdb.py} $d/compat/compatdb.py
+                cp ${../../tools/compat/apps.json} $d/compat/apps.json
+                cp ${../../tools/appsweep/appsweep.py} $d/appsweep/appsweep.py
+                cp ${../../tools/selftest/pd-selftest.py} $d/selftest/pd-selftest.py
+                printf '%s\n' '#!/bin/sh' 'exec /usr/bin/python3 /usr/share/pd-selftest/selftest/pd-selftest.py "$@"' > $out/usr/bin/pd-selftest
+                chmod 755 $out/usr/bin/pd-selftest
+              '';
   activity = self.utilityApp { appName = "Activity"; appDir = "Activity"; installDir = "Applications/Utilities"; iconSvg = "activity.svg"; description = "PureDarwin Activity: processes, cores and memory"; };
-  argon-session = pkgs.runCommand "puredarwin-argon-session" { } ''
+  argon-session = pkgs.runCommand "puredarwin-argon-session" { meta.license = [ lib.licenses.mpl20 lib.licenses.bsd2 ]; } ''
                 install -Dm755 ${../../src/Userspace/argon-session/argon-session} \
                   $out/usr/libexec/argon-session
                 install -Dm644 ${../../src/Userspace/argon-session/org.puredarwin.argon.plist} \
@@ -2121,29 +2672,6 @@
                 '';
               });
   disks = self.utilityApp { appName = "Disks"; appDir = "Disks"; installDir = "Applications/Utilities"; iconSvg = "disks.svg"; description = "PureDarwin Disks: drives, partitions and volumes"; };
-  fbdoom = (self.mkPureDarwin {
-              pname = "puredarwin-fbdoom";
-              src = self.fbdoomSource;
-              buildTargets = [ "fbdoom" ];
-              enableProjects = false;
-              enableKernel = false;
-              installUserland = false;
-              installKernel = false;
-              extraCmakeFlags = [
-                "-DPUREDARWIN_ENABLE_FBDOOM=ON"
-                "-DPUREDARWIN_COREFOUNDATION_PREFIX=${self.corefoundation}"
-                "-DPUREDARWIN_FBDOOM_SOURCE=${self.fbdoomExternalSrc}"
-                "-DPUREDARWIN_AUDIOTOOLBOX_PREFIX=${self.audiotoolbox}"
-                "-DPUREDARWIN_CHOCOLATE_DOOM_SOURCE=${self.chocolateDoomPatchedSrc}"
-              ];
-            }).overrideAttrs (old: {
-              installPhase = ''
-                runHook preInstall
-                mkdir -p $out/usr/bin
-                cp build-nix/src/Userspace/fbdoom/fbdoom $out/usr/bin/fbdoom
-                runHook postInstall
-              '';
-            });
   gnutls = self.mkSharedXorgLib {
               pname = "puredarwin-gnutls";
               inherit (pkgs.gnutls) version src;
@@ -2179,7 +2707,7 @@
                 "--disable-hardware-acceleration"
               ];
             };
-  iconThemes = pkgs.runCommand "puredarwin-icon-themes" { } ''
+  iconThemes = pkgs.runCommand "puredarwin-icon-themes" { meta.license = lib.flatten [ pkgs.hicolor-icon-theme.meta.license pkgs.adwaita-icon-theme.meta.license ]; } ''
                 mkdir -p "$out/share/icons"
                 cp -a ${pkgs.hicolor-icon-theme}/share/icons/hicolor "$out/share/icons/"
                 cp -a ${pkgs.adwaita-icon-theme}/share/icons/Adwaita "$out/share/icons/"
@@ -2210,10 +2738,29 @@
                   runHook postInstall
                 '';
               });
+  libSystemLink = callPackage ../pkgs/toolchain/libsystem-link.nix { };
+  libpmenergy = callPackage ../pkgs/apple/libpmenergy.nix { };
+  libsandbox = callPackage ../pkgs/apple/libsandbox.nix {
+    src = ../../src/Libraries/libsandbox;
+    appleSdk = pkgs.appleSdk;
+  };
+  kerberos = callPackage ../pkgs/apple/kerberos.nix {
+    src = ../../src/Frameworks/Kerberos;
+    appleSdk = pkgs.appleSdk;
+  };
+  frameworkLinkStubs = callPackage ../pkgs/toolchain/framework-link-stubs.nix {
+    appleSdk = pkgs.appleSdk;
+  };
+  linkStubSmoke = callPackage ../pkgs/toolchain/link-stub-smoke.nix {
+    appleSdk = pkgs.appleSdk;
+  };
+  linkStubCheck = callPackage ../pkgs/toolchain/link-stub-check.nix {
+    appleSdk = pkgs.appleSdk;
+  };
   libSystem = self.mkPureDarwin {
               pname = "puredarwin-libsystem";
               src = self.libSystemSource;
-              buildTargets = [ "libSystem_B_stub" "libDER_static" "dyld" "libsystem_kernel_static" "libdispatch_static" "XPC_libnv_static" "XPC_libinfo_static" "XPC_libxpc_static" "XPC_launchd_static" "XPC_launchd_mig_static" "XPC_notify_client_static" "notifyd" "logd" ];
+              buildTargets = [ "libSystem_B_stub" "libDER_static" "dyld" "libsystem_kernel_static" "libdispatch_static" "XPC_libnv_static" "XPC_libinfo_static" "XPC_libxpc_static" "XPC_libignition_static" "XPC_launchd_static" "XPC_launchd_mig_static" "XPC_notify_client_static" "notifyd" "logd" ];
               enableUserspace = false;
               enableKernel = false;
               installUserland = false;
@@ -2285,6 +2832,11 @@
               pname = "puredarwin-libxshmfence";
               inherit (pkgs.libxshmfence) version src;
               deps = [ pkgs.xorgproto ];
+              # the fence of Linux's layout on shared ulocks: a Linux X server triggers it with a futex
+              postPatchExtra = ''
+                cp ${../pkgs/x11/xshmfence_ulock.h} src/xshmfence_pthread.h
+                cp src/xshmfence_futex.c src/xshmfence_pthread.c
+              '';
               configureFlags = [ "--with-shared-memory-dir=/tmp" ];
             };
   logs = self.utilityApp { appName = "Logs"; appDir = "Logs"; installDir = "Applications/Utilities"; iconSvg = "logs.svg"; description = "PureDarwin Logs: the kernel buffer and /var/log, followed live"; };
@@ -2380,12 +2932,62 @@
               installKernel = false;
               prebuiltLibSystem = self.libSystem;
             };
+  # Apache NimBLE (Apache-2.0), the Bluetooth LE host pdbluetoothd runs, unchanged
+  nimbleSrc = pkgs.fetchFromGitHub {
+    owner = "apache";
+    repo = "mynewt-nimble";
+    rev = "3a0c45411138c852bfc80f20ee54947e369b89b2";
+    sha256 = "1dlya5yjs256s2a7kvx45znb6zr1ykyy63c3p24w0r73nrqb7q3v";
+  };
+  # Mbed TLS, used under Apache-2.0 (it is Apache-2.0 OR GPL-2.0-or-later): AES-CMAC and P-256 for pairing
+  mbedtlsSrc = pkgs.fetchFromGitHub {
+    owner = "Mbed-TLS";
+    repo = "mbedtls";
+    rev = "mbedtls-3.6.8";
+    sha256 = "03jmjdg94x4gm5s50wv4j86xm5sjsp6al646wy8hs413fakab8lb";
+  };
+  # the Bluetooth LE host for HID devices and its btutil, with the licences of what they are built from
+  bluetooth = (self.mkPureDarwin {
+              pname = "puredarwin-bluetooth";
+              src = self.userlandSource;
+              buildTargets = [ "pdbluetoothd" "btutil" ];
+              enableProjects = false;
+              enableKernel = false;
+              enableLibraries = false;
+              enableTools = false;
+              installUserland = false;
+              installKernel = false;
+              prebuiltLibSystem = self.libSystem;
+              extraCmakeFlags = [
+                "-DPD_NIMBLE_DIR=${self.nimbleSrc}"
+                "-DPD_MBEDTLS_DIR=${self.mbedtlsSrc}"
+              ];
+            }).overrideAttrs (old: {
+              # IOHIDResource makes HID devices only for a process holding this entitlement
+              nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.ldid ];
+              postInstall = (old.postInstall or "") + ''
+                # the bond gate's test, on the build host: a failure fails the build
+                ${pkgs.stdenv.cc}/bin/cc -std=c11 -I ${../../tests/pdbluetoothd} -I ${../../src/Userspace/pdbluetoothd} \
+                  ${../../tests/pdbluetoothd/bondgate_test.c} ${../../src/Userspace/pdbluetoothd/bondgate.c} -o bondgate_test
+                ./bondgate_test
+                d=build-nix/src/Userspace/pdbluetoothd
+                install -Dm755 "$(find $d -type f -name pdbluetoothd -perm -0100 | head -n 1)" $out/usr/sbin/pdbluetoothd
+                ldid -S${../../src/Userspace/pdbluetoothd/pdbluetoothd.entitlements} $out/usr/sbin/pdbluetoothd
+                install -Dm755 "$(find $d -type f -name btutil -perm -0100 | head -n 1)" $out/usr/bin/btutil
+                install -Dm644 ${../../src/Userspace/pdbluetoothd/org.puredarwin.pdbluetoothd.plist} \
+                  $out/System/Library/LaunchDaemons/org.puredarwin.pdbluetoothd.plist
+                install -Dm644 ${self.nimbleSrc}/LICENSE $out/usr/share/doc/pdbluetoothd/LICENSE.nimble
+                install -Dm644 ${self.nimbleSrc}/NOTICE $out/usr/share/doc/pdbluetoothd/NOTICE.nimble
+                install -Dm644 ${self.mbedtlsSrc}/LICENSE $out/usr/share/doc/pdbluetoothd/LICENSE.mbedtls
+              '';
+            });
   text-editor = self.utilityApp { appName = "Text Editor"; appDir = "TextEditor"; iconSvg = "texteditor.svg"; description = "PureDarwin Text Editor: plain text documents"; };
   userland = (self.mkPureDarwin {
               pname = "puredarwin-userland";
               src = self.userlandSource;
               buildTargets = [
-      "pd-init" "pd-update-installer" "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "drmprobe" "sh" "gpt" ]
+                "pd-init" "pd-update-installer" "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "ntpd" "ntpq" "sntp" "netstat" "ifconfig" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "hfs_util" "msdos_util" "apfs_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "drmprobe" "lsof" "sh" "gpt" "sandbox-exec"
+              ]
                 # shell_cmds (+ tsort/uuencode/uudecode)
                 ++ [ "basename" "chown" "dirname" "echo" "false" "getopt" "hostname" "jot" "kill" "logname" "mktemp" "nice" "nohup" "passwd" "sudo" "printenv" "pwd" "renice" "seq" "shlock" "sleep" "tee" "test_cmd" "true" "tsort" "uname" "yes" "uuencode" "uudecode" ]
                 # text_cmds
@@ -2419,7 +3021,9 @@
   userlandNox = self.mkPureDarwin {
               pname = "puredarwin-userland-nox";
               src = self.userlandSource;
-              buildTargets = [ "pd-init" "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "drmprobe" "sh" "gpt" ]
+              buildTargets = [
+                "pd-init" "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "ntpd" "ntpq" "sntp" "netstat" "ifconfig" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "hfs_util" "msdos_util" "apfs_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "drmprobe" "lsof" "sh" "gpt" "sandbox-exec"
+              ]
                 ++ [ "basename" "chown" "dirname" "echo" "false" "getopt" "hostname" "jot" "kill" "logname" "mktemp" "nice" "nohup" "passwd" "sudo" "printenv" "pwd" "renice" "seq" "shlock" "sleep" "tee" "test_cmd" "true" "tsort" "uname" "yes" "uuencode" "uudecode" ]
                 ++ [ "banner" "cat" "colrm" "comm" "cut" "expand" "fold" "head" "lam" "look" "nl" "paste" "rev" "split" "tail" "tr" "unexpand" "uniq" "wc" ];
               enableProjects = false;
@@ -2431,7 +3035,7 @@
               prebuiltLibSystem = self.libSystem;
               extraCmakeFlags = [ "-DPUREDARWIN_COREFOUNDATION_PREFIX=${self.corefoundation}" ];
             };
-  xkeyboardConfig = pkgs.runCommand "puredarwin-xkeyboard-config" { } ''
+  xkeyboardConfig = pkgs.runCommand "puredarwin-xkeyboard-config" { meta.license = pkgs.xkeyboard_config.meta.license; } ''
                 mkdir -p "$out/usr/share"
                 cp -a ${pkgs.xkeyboard_config}/share/X11 "$out/usr/share/X11"
                 chmod -R u+w "$out/usr/share/X11"
@@ -2443,7 +3047,8 @@
                   chmod -R u+w "$out/usr/share/X11/xkb"
                 fi
               '';
-  xlibLocale = pkgs.runCommand "puredarwin-libx11-locale" { } ''
+  # libX11's locale data, under libX11's own licence
+  xlibLocale = pkgs.runCommand "puredarwin-libx11-locale" { meta.license = pkgs.libX11.meta.license; } ''
                 mkdir -p "$out/usr/share/X11"
                 cp -a ${pkgs.libX11}/share/X11/locale "$out/usr/share/X11/locale"
                 chmod -R u+w "$out/usr/share/X11/locale"

@@ -1,4 +1,6 @@
-// the A733's cluster clocks, CPU rails and thermal sensors. pddvfs=1 reads them back and throttles on Linux's trips,
+// PDSun60iDVFS.cpp - allwinner A733 cluster clocks, rails and thermal throttling
+// Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MIT
+// the A733's cluster clocks, CPU rails and thermal sensors. pddvfs=1 reads them back and throttles on its own generic trips,
 // pddvfs=2 also writes today's settings back once, and pda76mhz=/pda55mhz=MHZ then raise a cluster to an OPP
 
 #include <IOKit/IOLib.h>
@@ -39,21 +41,22 @@ extern "C" int pd_sync_bounded(void);
 #define AXP_DCDC3       0x14
 #define AXP_DCDC5       0x16
 
-// sensors: 0 CPUB, 1 DDR, 2 NPU, 3 CPUL, 4 GPU. raw counts fall as it warms: T = 165 C - 57 mC * raw,
-// fitted on this board against Linux's readings (within 1.5 C)
+// sensors: 0 CPUB, 1 DDR, 2 NPU, 3 CPUL, 4 GPU. raw counts fall as it warms, converted with the H6 formula
+// of FreeBSD's aw_thermal.c (mC = 194744 - 67.2 * raw), not yet checked against this chip's manual
 #define CCU_BASE        0x02002000ULL
 #define CCU_THS0_BGR    0x0FE4
 #define THS_BASE        0x02522000ULL
+#define THS_CTRL        0x00
 #define THS_EN          0x04
 #define THS_PER         0x08
 #define THS_FILTER      0x30
 #define THS_CDATA0      0xA0
 #define THS_DATA0       0xC0
 
-// the trips Linux uses: 90 C passive (OPP steps down, back up below 80 C), 110 C critical
-#define TRIP_THROTTLE_MC  90000
-#define TRIP_RELEASE_MC   80000
-#define TRIP_CRITICAL_MC  110000
+// our own generic trips: 85 C passive (OPP steps down, back up below 75 C), 105 C critical
+#define TRIP_THROTTLE_MC  85000
+#define TRIP_RELEASE_MC   75000
+#define TRIP_CRITICAL_MC  105000
 
 static volatile uint8_t *sPll, *sTwi, *sThs;
 static thread_call_t sThermalCall;
@@ -189,7 +192,7 @@ ths_mc(int sensor)
 
 	if (raw == 0)
 		return THS_NONE;
-	return 165000 - 57 * (int32_t)raw;
+	return 194744 - (int32_t)(raw * 672 / 10);
 }
 
 static void
@@ -231,13 +234,13 @@ pd_dvfs_nochange_write(void)
 
 struct pd_opp { uint32_t mhz, mv; };
 
-// this chip's operating points (Linux's OPP tables for its bin), lowest first. 1014 MHz is U-Boot's clock and the floor
+// conservative operating points we chose, unmeasured, to be replaced by on-board measurement. 1014 MHz at 800 mV
+// is the firmware's boot clock and rail and the top, the lower points keep the same rail. multiples of 26 MHz
 static const struct pd_opp kA55Opp[] = {
-	{ 1014, 800 }, { 1196, 800 }, { 1404, 840 }, { 1508, 880 }, { 1612, 920 }, { 1716, 960 }, { 1794, 1000 },
+	{ 598, 800 }, { 806, 800 }, { 1014, 800 },
 };
 static const struct pd_opp kA76Opp[] = {
-	{ 1014, 800 }, { 1404, 800 }, { 1508, 820 }, { 1612, 840 }, { 1716, 870 },
-	{ 1794, 920 }, { 1898, 970 }, { 1950, 1000 }, { 2002, 1050 },
+	{ 598, 800 }, { 806, 800 }, { 1014, 800 },
 };
 
 // one cluster: its PLL, its rail, its OPPs, and the cluster type whose cores relock it (never its own)
@@ -272,12 +275,20 @@ on_cluster(cluster_type_t type)
 	return false;
 }
 
-// relock with interrupts off on a core of the other cluster, the cluster parked on the 26 MHz crystal meanwhile
-// as Linux's sunxi mux notifier does
+// PLL bits (5.1.10.18): 29 LOCK_ENABLE, 28 LOCK, 27 PLL_OUTPUT_GATE, 26 PLL_UPDATE, [15:8] N
+#define PLL_LOCK_EN     (1U << 29)
+#define PLL_LOCK        (1U << 28)
+#define PLL_OUT_GATE    (1U << 27)
+#define PLL_UPDATE      (1U << 26)
+// CPU_SLOW_CLK_SEL_REG (5.1.10.42): [1:0] 00 = DCXO
+#define PLL_SLOW_SEL    0x3034
+
+// relock with interrupts off on a core of the other cluster. the cluster runs on CPU_SLOW_CLK meanwhile
+// (CLK_REG [26:24] 0, glitch-free and dynamic, 5.1.10.25), and the PLL follows 5.1.4.2 p.244-245
 static bool
 pll_relock_here(const struct pd_cluster *c, uint32_t ctrl)
 {
-	uint32_t clk = rd(sPll, c->clkReg);
+	uint32_t clk = rd(sPll, c->clkReg), w;
 	bool locked = false;
 	boolean_t intr = ml_set_interrupts_enabled(FALSE);
 
@@ -285,14 +296,37 @@ pll_relock_here(const struct pd_cluster *c, uint32_t ctrl)
 		ml_set_interrupts_enabled(intr);
 		return false;
 	}
+	// CPU_SLOW_CLK must be the DCXO (5.1.10.42)
+	if ((rd(sPll, PLL_SLOW_SEL) & 3) != 0) {
+		wr(sPll, PLL_SLOW_SEL, rd(sPll, PLL_SLOW_SEL) & ~3U);
+		if ((rd(sPll, PLL_SLOW_SEL) & 3) != 0) {
+			ml_set_interrupts_enabled(intr);
+			return false;
+		}
+	}
 	wr(sPll, c->clkReg, clk & ~(7U << 24));
 	IODelay(1);
-	wr(sPll, c->ctrlReg, ctrl | (1U << 26));
+	// steps 1-2: output gate off, then LOCK_ENABLE off
+	w = rd(sPll, c->ctrlReg) & ~PLL_UPDATE & ~PLL_OUT_GATE;
+	wr(sPll, c->ctrlReg, w);
+	w &= ~PLL_LOCK_EN;
+	wr(sPll, c->ctrlReg, w);
+	// step 3: the new N (and M1, M0, P as given)
+	w = ctrl & ~PLL_UPDATE & ~PLL_OUT_GATE & ~PLL_LOCK_EN;
+	wr(sPll, c->ctrlReg, w);
+	// steps 4-6: LOCK_ENABLE on, then PLL_UPDATE
+	w |= PLL_LOCK_EN;
+	wr(sPll, c->ctrlReg, w);
+	wr(sPll, c->ctrlReg, w | PLL_UPDATE);
+	// step 7: wait for the update to apply and LOCK to read 1
 	for (int i = 0; i < 1000 && !locked; i++) {
 		IODelay(10);
-		locked = (rd(sPll, c->ctrlReg) & (1U << 28)) != 0 && (rd(sPll, c->ctrlReg) & (1U << 26)) == 0;
+		uint32_t r = rd(sPll, c->ctrlReg);
+		locked = (r & PLL_LOCK) != 0 && (r & PLL_UPDATE) == 0;
 	}
+	// steps 8-9: 20 us, then output gate on
 	IODelay(20);
+	wr(sPll, c->ctrlReg, w | PLL_OUT_GATE);
 	wr(sPll, c->clkReg, clk);
 	ml_set_interrupts_enabled(intr);
 	return locked;
@@ -451,8 +485,8 @@ cluster_boot_raise(struct pd_cluster *c, const char *arg)
 	IOLog("PDSun60iDVFS: %s raise to %u MHz refused (not an OPP above today's)\n", c->name, mhz);
 }
 
-// thermal emergency: one log line, a sync capped at sync_timeout_seconds, then psci SYSTEM_OFF (what
-// Linux uses here). the AXP8191 off control is a fallback only when pdaxpoff=0xRRVV names it
+// thermal emergency: one log line, a sync capped at sync_timeout_seconds, then psci SYSTEM_OFF (the usual
+// way off here). the AXP8191 off control is a fallback only when pdaxpoff=0xRRVV names it
 static void
 pd_thermal_poweroff(int32_t t)
 {
@@ -475,8 +509,8 @@ pd_thermal_poweroff(int32_t t)
 	panic("PDSun60iDVFS: CPU at %d C for 10 s and power-off returned", t / 1000);
 }
 
-// step_wise as Linux runs it, both clusters bound to the hotter CPU sensor: at 90 C and above each cluster drops one
-// OPP per second while the temperature still rises (every 5 s if it holds), below 80 C each climbs one OPP every 3 s
+// step-down policy, both clusters bound to the hotter CPU sensor: at the passive trip and above each cluster drops one
+// OPP per second while the temperature still rises (every 5 s if it holds), below the release each climbs one OPP every 3 s
 #define STEP_UP_TICKS   3
 #define STEP_HOLD_TICKS 5
 
@@ -582,17 +616,24 @@ PDSun60iDVFS_start(void)
 		IOLog("PDSun60iDVFS: register mapping failed\n");
 		return;
 	}
-	// the sensors as Linux runs them, when firmware left them off. calibration: this board's fused values
+	// THS init when firmware left the sensors off, query mode steps 1-9 of 7.1.6.1 (p.343-344)
 	if ((rd(sThs, THS_EN) & 0x1f) != 0x1f) {
-		wr(ccu, CCU_THS0_BGR & 0xfff, rd(ccu, CCU_THS0_BGR & 0xfff) | (1U << 16) | 1U);
+		wr(ccu, CCU_THS0_BGR & 0xfff, rd(ccu, CCU_THS0_BGR & 0xfff) | (1U << 16));	// step 1: de-assert reset
+		wr(ccu, CCU_THS0_BGR & 0xfff, rd(ccu, CCU_THS0_BGR & 0xfff) | 1U);		// step 2: clock on
 		IODelay(10);
+		// steps 3-4: acquire time 0x2F in [15:0], divider 0x1DF in [31:16] (7.1.8.1)
+		wr(sThs, THS_CTRL, 0x01df002f);
+		// step 5: THERMAL_PER [31:12] = 0x3A, 4096 * (n + 1) / CLK_IN = 10 ms (7.1.8.3)
+		wr(sThs, THS_PER, 0x3aU << 12);
+		// steps 6-7: filter on (bit 2), filter type 1 ([1:0])
+		wr(sThs, THS_FILTER, 0x5);
+		// step 8: calibration read from the SID, here this board's fused values when firmware left them unset
 		if (rd(sThs, THS_CDATA0) == 0) {
 			wr(sThs, THS_CDATA0, 0x07db07d5);
 			wr(sThs, THS_CDATA0 + 4, 0x07df07da);
 			wr(sThs, THS_CDATA0 + 8, 0x000007d2);
 		}
-		wr(sThs, THS_PER, 0x0001c000);
-		wr(sThs, THS_FILTER, 0x5);
+		// step 9: enable all five sensors (7.1.8.2)
 		wr(sThs, THS_EN, 0x1f);
 	}
 	// wait for the first sample of both CPU sensors, up to 1 s

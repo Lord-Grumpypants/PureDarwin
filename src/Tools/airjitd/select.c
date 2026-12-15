@@ -96,12 +96,10 @@ enum pd_backend_kind pd_backend_choose(void) {
     chosen = try_opengl(0) ? f : PD_BACKEND_CPU;
   else if (f == PD_BACKEND_CPU)
     chosen = f;
-  else if (!env_off("AIRJITD_VULKAN") && try_vulkan())
-    chosen = PD_BACKEND_VULKAN;
-  else if (!env_off("AIRJITD_OPENGL") && try_opengl(1))
-    chosen = PD_BACKEND_OPENGL;
-  else
-    chosen = PD_BACKEND_CPU;
+  else {
+    // Vulkan whenever it comes up, software or not, then the CPU: OpenGL is not on par yet and runs only when forced
+    chosen = !env_off("AIRJITD_VULKAN") && try_vulkan() ? PD_BACKEND_VULKAN : PD_BACKEND_CPU;
+  }
   choosing = 0;
   logmsg("AIRJITD: %s backend%s", pd_backend_name(chosen), f && f != chosen ? " (the forced one did not come up)" : "");
   return chosen;

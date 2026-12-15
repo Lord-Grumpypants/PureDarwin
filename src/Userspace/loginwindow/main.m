@@ -4,7 +4,10 @@
 // runs as root on the system compositor and starts the session in a child that has become the user
 
 #import <AppKit/AppKit.h>
+#import "LoginStyle.h"
 #include "pdaccounts.h"
+#include "fp_client.h"
+#include <SystemConfiguration/SCDynamicStoreSetSpecificPrivate.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -18,76 +21,31 @@
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define LOGIN_PREFS @"/Library/Preferences/org.puredarwin.loginwindow.plist"
 #define USER_SESSION "/usr/libexec/pd-user-session"
+// macOS's own key for the account that logs in at startup
+#define AUTOLOGIN_PREFS @"/Library/Preferences/com.apple.loginwindow.plist"
+// once a boot, launchd empties /var/run
+#define AUTOLOGIN_DONE "/var/run/org.puredarwin.loginwindow.autologin"
+// macOS's mark that the first boot's setup is finished
+#define SETUP_DONE "/var/db/.AppleSetupDone"
+// the running session: who, its setsid and its mark
+#define SESSION_FILE "/var/run/org.puredarwin.loginwindow.session"
+#define SESSION_KEY "PD_LOGIN_SESSION="
+// the menu bar's Restart and Shut Down: posted with the session key's number as state, so only the
+// person at the console, whose processes carry the key, can ask
+#define POWER_RESTART_NOTIFY "org.puredarwin.loginwindow.restart"
+#define POWER_SHUTDOWN_NOTIFY "org.puredarwin.loginwindow.shutdown"
+uint32_t notify_register_dispatch(const char *name, int *out_token, dispatch_queue_t queue, void (^handler)(int token));
+uint32_t notify_get_state(int token, uint64_t *state64);
 
 extern char **environ;
-
-static NSColor *rgba(int r, int g, int b, CGFloat a)
-{
-    return [NSColor colorWithCalibratedRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
-}
-
-static NSColor *white(CGFloat a)
-{
-    return [NSColor colorWithCalibratedWhite:1 alpha:a];
-}
-
-static NSFont *font(NSString *name, CGFloat size)
-{
-    return [NSFont fontWithName:name size:size] ?: [NSFont systemFontOfSize:size];
-}
-
-// the shadow the demo puts under all text on the picture, 0 1px 3px at 25%
-static NSShadow *textShadow(CGFloat blur, CGFloat alpha)
-{
-    NSShadow *s = [[[NSShadow alloc] init] autorelease];
-
-    [s setShadowOffset:NSMakeSize(0, -1)];
-    [s setShadowBlurRadius:blur];
-    [s setShadowColor:[NSColor colorWithCalibratedWhite:0 alpha:alpha]];
-    return s;
-}
-
-// macOS's AppleAccentColor numbers, the demo's swatches, blue by default
-static NSColor *accentColor(id value)
-{
-    static const struct { int value; int r, g, b; } accents[] = {
-        { 4, 0x2f, 0x6f, 0xdb }, { 5, 0x9b, 0x4f, 0xd1 }, { 6, 0xe0, 0x45, 0x7b }, { 0, 0xe5, 0x48, 0x3f },
-        { 1, 0xf0, 0x8a, 0x24 }, { 2, 0xf2, 0xc2, 0x30 }, { 3, 0x4c, 0xae, 0x4f }, { -1, 0x8c, 0x8c, 0x8c },
-    };
-    int v = value != nil ? [value intValue] : 4;
-
-    for (unsigned i = 0; i < sizeof(accents) / sizeof(accents[0]); i++) {
-        if (accents[i].value == v)
-            return rgba(accents[i].r, accents[i].g, accents[i].b, 1);
-    }
-    return rgba(0x2f, 0x6f, 0xdb, 1);
-}
-
-static NSString *initials(NSString *name)
-{
-    NSArray *words = [[name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]
-                      componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    NSMutableArray *parts = [NSMutableArray array];
-    NSString *first, *last;
-
-    for (NSString *w in words) {
-        if ([w length] > 0)
-            [parts addObject:w];
-    }
-    if ([parts count] == 0)
-        return @"?";
-    first = [[parts[0] substringToIndex:1] uppercaseString];
-    if ([parts count] == 1)
-        return first;
-    last = [[[parts lastObject] substringToIndex:1] uppercaseString];
-    return [first stringByAppendingString:last];
-}
 
 // one account as the screen needs it
 @interface Person : NSObject {
@@ -177,8 +135,10 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     NSRect _submitRect, _fieldRect, _prevRect, _nextRect, _powerRects[3];
     id _target;
     SEL _action;
+    NSString *_placeholder;
 }
 - (void)loadLook;
+- (void)drawWallInRect:(NSRect)b;
 - (Person *)person;
 - (void)reset;
 @end
@@ -200,87 +160,10 @@ typedef enum { HitNone, HitSubmit, HitSleep, HitRestart, HitShutDown, HitPrev, H
     return [_people count] ? _people[_current] : nil;
 }
 
-// one horizontal box blur pass over premultiplied rgba rows, a running sum keeps it linear in the radius
-static void boxRows(unsigned char *px, int w, int h, int stride, int r, unsigned char *tmp)
-{
-    for (int y = 0; y < h; y++) {
-        unsigned char *row = px + (size_t)y * stride;
-        int sum[4] = { 0, 0, 0, 0 }, n = 2 * r + 1;
-
-        for (int i = -r; i <= r; i++) {
-            int x = i < 0 ? 0 : i >= w ? w - 1 : i;
-            for (int c = 0; c < 4; c++)
-                sum[c] += row[x * 4 + c];
-        }
-        for (int x = 0; x < w; x++) {
-            int out = x + r + 1 >= w ? w - 1 : x + r + 1, in = x - r < 0 ? 0 : x - r;
-
-            for (int c = 0; c < 4; c++) {
-                tmp[x * 4 + c] = (unsigned char)(sum[c] / n);
-                sum[c] += row[out * 4 + c] - row[in * 4 + c];
-            }
-        }
-        memcpy(row, tmp, (size_t)w * 4);
-    }
-}
-
-// the same pass down the columns, through a transposed copy so it reuses the row code
-static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
-{
-    unsigned char *t = malloc((size_t)w * h * 4), *line = malloc((size_t)h * 4);
-
-    if (t == NULL || line == NULL) {
-        free(t);
-        free(line);
-        return;
-    }
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            memcpy(t + ((size_t)x * h + y) * 4, px + (size_t)y * stride + x * 4, 4);
-    boxRows(t, h, w, h * 4, r, line);
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            memcpy(px + (size_t)y * stride + x * 4, t + ((size_t)x * h + y) * 4, 4);
-    free(t);
-    free(line);
-}
-
 // the desktop picture at half the screen's size, three box passes approach the demo's 28px gaussian
 - (NSImage *)frosted:(NSImage *)picture
 {
-    NSSize size = [picture size];
-    int w = MAX(64, (int)NSWidth([self bounds]) / 2), h = MAX(40, (int)NSHeight([self bounds]) / 2);
-    NSBitmapImageRep *rep;
-    NSImage *image;
-    unsigned char *tmp;
-    CGFloat scale;
-    NSRect from;
-
-    if (size.width <= 0 || size.height <= 0)
-        return nil;
-    rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4
-                                                     hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
-                                                  bytesPerRow:w * 4 bitsPerPixel:32] autorelease];
-    scale = MAX(w / size.width, h / size.height);
-    from.size = NSMakeSize(w / scale, h / scale);
-    from.origin = NSMakePoint((size.width - from.size.width) / 2, (size.height - from.size.height) / 2);
-    [NSGraphicsContext saveGraphicsState];
-    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
-    [picture drawInRect:NSMakeRect(0, 0, w, h) fromRect:from operation:NSCompositeCopy fraction:1];
-    [[NSGraphicsContext currentContext] flushGraphics];
-    [NSGraphicsContext restoreGraphicsState];
-
-    tmp = malloc((size_t)MAX(w, h) * 4);
-    if (tmp != NULL) {
-        for (int pass = 0; pass < 3; pass++) {
-            boxRows([rep bitmapData], w, h, (int)[rep bytesPerRow], 8, tmp);
-            boxColumns([rep bitmapData], w, h, (int)[rep bytesPerRow], 8);
-        }
-        free(tmp);
-    }
-    image = [[[NSImage alloc] initWithSize:NSMakeSize(w, h)] autorelease];
-    [image addRepresentation:rep];
-    return image;
+    return LWFrosted(picture, (int)NSWidth([self bounds]) / 2, (int)NSHeight([self bounds]) / 2);
 }
 
 - (void)loadLook
@@ -294,7 +177,7 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [_wall release];
     _wall = [[self frosted:picture] retain];
     [_accent release];
-    _accent = [accentColor(personPref(p, @".GlobalPreferences", @"AppleAccentColor")) retain];
+    _accent = [LWAccentColor(personPref(p, @".GlobalPreferences", @"AppleAccentColor")) retain];
     _dark = personPref(p, @".GlobalPreferences", @"AppleInterfaceStyle") != nil;
     _clock24 = [personPref(p, @"org.puredarwin.MenuBar", @"Clock24") boolValue];
     [self setNeedsDisplay:YES];
@@ -325,19 +208,13 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     BOOL running = NO;
 
     if (_shakeStart != nil) {
-        // the demo's keyframes: left at 15% and 55%, right at 35% and 75% of 0.4 s
-        CGFloat t = -[_shakeStart timeIntervalSinceNow] / 0.4;
-        static const CGFloat keys[][2] = { { 0, 0 }, { .15, -9 }, { .35, 9 }, { .55, -9 }, { .75, 9 }, { 1, 0 } };
+        NSTimeInterval t = -[_shakeStart timeIntervalSinceNow];
 
-        _shake = 0;
-        if (t >= 1) {
+        _shake = LWShakeOffset(t);
+        if (t >= LW_SHAKE_SECONDS) {
             [_shakeStart release];
             _shakeStart = nil;
         } else {
-            for (int i = 0; i < 5; i++) {
-                if (t >= keys[i][0] && t <= keys[i + 1][0])
-                    _shake = keys[i][1] + (keys[i + 1][1] - keys[i][1]) * (t - keys[i][0]) / (keys[i + 1][0] - keys[i][0]);
-            }
             running = YES;
         }
     }
@@ -402,25 +279,25 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
 // frosted round control, the demo's glass with its half-pixel edge
 - (void)glass:(NSBezierPath *)path
 {
-    [(_dark ? white(.13) : white(.2)) setFill];
-    [path fill];
-    [(_dark ? white(.2) : white(.32)) setStroke];
-    [path setLineWidth:.5];
-    [path stroke];
+    LWGlass(path, _dark);
 }
 
 - (void)drawWall
 {
-    NSRect b = [self bounds];
+    [self drawWallInRect:[self bounds]];
+}
 
-    [rgba(0xd9, 0x77, 0x5a, 1) setFill];
+- (void)drawWallInRect:(NSRect)b
+{
+
+    [LWRGBA(0xd9, 0x77, 0x5a, 1) setFill];
     NSRectFill(b);
     if (_wall != nil) {
         [[NSGraphicsContext currentContext] setImageInterpolation:NSImageInterpolationHigh];
         // drawn past the edges like the demo's inset:-40px, so the soft edge never shows
         [_wall drawInRect:NSInsetRect(b, -20, -20) fromRect:NSZeroRect operation:NSCompositeCopy fraction:1 respectFlipped:YES hints:nil];
     }
-    [(_dark ? rgba(10, 6, 8, .42) : rgba(40, 18, 12, .12)) setFill];
+    [(_dark ? LWRGBA(10, 6, 8, .42) : LWRGBA(40, 18, 12, .12)) setFill];
     NSRectFillUsingOperation(b, NSCompositeSourceOver);
 }
 
@@ -432,8 +309,8 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     NSBezierPath *p = [NSBezierPath bezierPath];
 
     [NSGraphicsContext saveGraphicsState];
-    [textShadow(2, .25) set];
-    [white(1) set];
+    [LWTextShadow(2, .25) set];
+    [LWWhite(1) set];
     // sound: a speaker and two waves
     [p moveToPoint:NSMakePoint(x, y - 3)];
     [p lineToPoint:NSMakePoint(x + 3, y - 3)];
@@ -478,10 +355,10 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [df setDateFormat:_clock24 ? @"H:mm" : @"h:mm"];
     time = [df stringFromDate:now];
 
-    dateAttrs = @{ NSFontAttributeName: font(@"Inter-Medium", 19), NSForegroundColorAttributeName: white(.92 * alpha),
-                   NSShadowAttributeName: textShadow(12, .18) };
-    timeAttrs = @{ NSFontAttributeName: font(@"Inter-SemiBold", size), NSForegroundColorAttributeName: white(alpha),
-                   NSShadowAttributeName: textShadow(12, .18), NSKernAttributeName: @(-0.02 * size) };
+    dateAttrs = @{ NSFontAttributeName: LWFont(@"Inter-Medium", 19), NSForegroundColorAttributeName: LWWhite(.92 * alpha),
+                   NSShadowAttributeName: LWTextShadow(12, .18) };
+    timeAttrs = @{ NSFontAttributeName: LWFont(@"Inter-SemiBold", size), NSForegroundColorAttributeName: LWWhite(alpha),
+                   NSShadowAttributeName: LWTextShadow(12, .18), NSKernAttributeName: @(-0.02 * size) };
     [self drawCentered:date at:top attributes:dateAttrs];
     [self drawCentered:time at:top + 24 attributes:timeAttrs];
 }
@@ -489,39 +366,8 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
 - (void)drawFace:(Person *)p in:(NSRect)r alpha:(CGFloat)alpha
 {
     NSImage *photo = p->picture ? [[[NSImage alloc] initWithContentsOfFile:p->picture] autorelease] : nil;
-    NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:r];
-    NSShadow *s = [[[NSShadow alloc] init] autorelease];
 
-    // 0 6px 22px at 25% under the photo, then a 2px ring at 35% white
-    [NSGraphicsContext saveGraphicsState];
-    [s setShadowOffset:NSMakeSize(0, -6)];
-    [s setShadowBlurRadius:22];
-    [s setShadowColor:[NSColor colorWithCalibratedWhite:0 alpha:.25 * alpha]];
-    [s set];
-    [rgba(0xd9, 0x77, 0x5a, alpha) setFill];
-    [circle fill];
-    [NSGraphicsContext restoreGraphicsState];
-
-    [NSGraphicsContext saveGraphicsState];
-    [circle addClip];
-    if (photo != nil) {
-        NSSize size = [photo size];
-        CGFloat scale = MAX(NSWidth(r) / size.width, NSHeight(r) / size.height);
-        NSRect from = NSMakeRect(0, 0, NSWidth(r) / scale, NSHeight(r) / scale);
-
-        from.origin = NSMakePoint((size.width - from.size.width) / 2, (size.height - from.size.height) / 2);
-        [photo drawInRect:r fromRect:from operation:NSCompositeSourceOver fraction:alpha respectFlipped:YES hints:nil];
-    } else {
-        NSDictionary *a = @{ NSFontAttributeName: font(@"Inter-SemiBold", 34), NSForegroundColorAttributeName: white(alpha) };
-        NSString *letters = initials(p->realName);
-        NSSize ls = [letters sizeWithAttributes:a];
-
-        [letters drawAtPoint:NSMakePoint(floor(NSMidX(r) - ls.width / 2), floor(NSMidY(r) - ls.height / 2)) withAttributes:a];
-    }
-    [NSGraphicsContext restoreGraphicsState];
-    [white(.35 * alpha) setStroke];
-    [circle setLineWidth:2];
-    [circle stroke];
+    LWDrawFace(r, photo, p->realName, alpha);
 }
 
 // a round glass button with an arrow or the spinner, at the right end of the field
@@ -534,18 +380,18 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
         NSBezierPath *arc = [NSBezierPath bezierPath];
         CGFloat deg = _spin * 180 / M_PI;
 
-        [white(.35) setStroke];
+        [LWWhite(.35) setStroke];
         [ring setLineWidth:2];
         [ring stroke];
         [arc appendBezierPathWithArcWithCenter:NSMakePoint(NSMidX(r), NSMidY(r)) radius:NSWidth(r) / 2 - 5 startAngle:deg endAngle:deg + 90];
-        [white(1) setStroke];
+        [LWWhite(1) setStroke];
         [arc setLineWidth:2];
         [arc stroke];
         return;
     }
     if ([_password length] == 0)
         return;
-    [white(.28) setFill];
+    [LWWhite(.28) setFill];
     [circle fill];
     NSBezierPath *arrow = [NSBezierPath bezierPath];
     CGFloat cx = NSMidX(r), cy = NSMidY(r);
@@ -558,7 +404,7 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [arrow setLineWidth:1.8];
     [arrow setLineCapStyle:NSRoundLineCapStyle];
     [arrow setLineJoinStyle:NSRoundLineJoinStyle];
-    [white(1) setStroke];
+    [LWWhite(1) setStroke];
     [arrow stroke];
 }
 
@@ -570,8 +416,8 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     // the demo's grid: face, name, field, hint with 12px between
     CGFloat block = 88 + 12 + 21 + 12 + 32 + 12 + 18, top = floor(NSHeight(b) - bottom - block);
     CGFloat cx = floor(NSMidX(b) + _shake);
-    NSDictionary *nameAttrs = @{ NSFontAttributeName: font(@"Inter-SemiBold", 17), NSForegroundColorAttributeName: white(alpha),
-                                 NSShadowAttributeName: textShadow(3, .25) };
+    NSDictionary *nameAttrs = @{ NSFontAttributeName: LWFont(@"Inter-SemiBold", 17), NSForegroundColorAttributeName: LWWhite(alpha),
+                                 NSShadowAttributeName: LWTextShadow(3, .25) };
     NSRect face = NSMakeRect(cx - 44, top, 88, 88), field;
     NSString *name;
     NSSize ns;
@@ -589,8 +435,8 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     // other people are a step away on either side of the photo
     _prevRect = _nextRect = NSZeroRect;
     if ([_people count] > 1) {
-        NSDictionary *chev = @{ NSFontAttributeName: font(@"Inter-SemiBold", 22), NSForegroundColorAttributeName: white(.7 * alpha),
-                                NSShadowAttributeName: textShadow(3, .25) };
+        NSDictionary *chev = @{ NSFontAttributeName: LWFont(@"Inter-SemiBold", 22), NSForegroundColorAttributeName: LWWhite(.7 * alpha),
+                                NSShadowAttributeName: LWTextShadow(3, .25) };
 
         _prevRect = NSMakeRect(cx - 44 - 52, top + 28, 32, 32);
         _nextRect = NSMakeRect(cx + 44 + 20, top + 28, 32, 32);
@@ -600,36 +446,15 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
 
     field = NSMakeRect(cx - 110, top + 88 + 12 + 21 + 12, 220, 32);
     _fieldRect = field;
-    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:field xRadius:16 yRadius:16];
-
-    [self glass:pill];
-    // the accent ring the field gets while it has focus, 3px at 55% just outside the pill
-    NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(field, -1.5, -1.5) xRadius:17.5 yRadius:17.5];
-    [[_accent colorWithAlphaComponent:.55 * alpha] setStroke];
-    [ring setLineWidth:3];
-    [ring stroke];
-
-    NSString *shown = [_password length] ? [@"" stringByPaddingToLength:[_password length] withString:@"•" startingAtIndex:0] :
-                                           NSLocalizedString(@"Enter Password", @"");
-    NSDictionary *fieldAttrs = @{ NSFontAttributeName: font(@"Inter-Regular", 14),
-                                  NSForegroundColorAttributeName: [_password length] ? white(alpha) : white(.78 * alpha),
-                                  NSKernAttributeName: @([_password length] ? 1.1 : 0) };
-    NSSize fs = [shown sizeWithAttributes:fieldAttrs];
-    NSRect clip = NSMakeRect(NSMinX(field) + 14, NSMinY(field), 220 - 14 - 32, 32);
-
-    [NSGraphicsContext saveGraphicsState];
-    NSRectClip(clip);
-    // a long password scrolls, the newest characters stay in view
-    [shown drawAtPoint:NSMakePoint(MIN(NSMinX(clip), NSMaxX(clip) - fs.width), floor(NSMidY(field) - fs.height / 2)) withAttributes:fieldAttrs];
-    [NSGraphicsContext restoreGraphicsState];
+    LWDrawField(field, _password, _placeholder ?: NSLocalizedString(@"Enter Password", @""), YES, _accent, _dark, alpha, 32);
 
     _submitRect = NSMakeRect(NSMaxX(field) - 4 - 24, NSMinY(field) + 4, 24, 24);
     [self drawSubmit:_submitRect];
 
     if (_hint != nil) {
-        NSDictionary *hintAttrs = @{ NSFontAttributeName: font(@"Inter-Regular", 12),
-                                     NSForegroundColorAttributeName: _hintBad ? rgba(0xff, 0xd0, 0xcc, alpha) : white(.78 * alpha),
-                                     NSShadowAttributeName: textShadow(2, .25) };
+        NSDictionary *hintAttrs = @{ NSFontAttributeName: LWFont(@"Inter-Regular", 12),
+                                     NSForegroundColorAttributeName: _hintBad ? LWRGBA(0xff, 0xd0, 0xcc, alpha) : LWWhite(.78 * alpha),
+                                     NSShadowAttributeName: LWTextShadow(2, .25) };
 
         [self drawCentered:_hint at:NSMaxY(field) + 12 attributes:hintAttrs];
     }
@@ -649,7 +474,7 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
         [moon appendBezierPathWithArcWithCenter:c radius:6.5 startAngle:-60 endAngle:240 clockwise:NO];
         [moon appendBezierPathWithArcWithCenter:NSMakePoint(c.x + 3.2, c.y - 2.6) radius:4.6 startAngle:200 endAngle:-20 clockwise:YES];
         [moon closePath];
-        [white(1) setFill];
+        [LWWhite(1) setFill];
         [moon fill];
         return;
     }
@@ -665,7 +490,7 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
         [p moveToPoint:NSMakePoint(c.x, c.y - 8.5)];
         [p lineToPoint:NSMakePoint(c.x, c.y - 1)];
     }
-    [white(1) setStroke];
+    [LWWhite(1) setStroke];
     [p stroke];
 }
 
@@ -673,8 +498,8 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
 {
     NSRect b = [self bounds];
     NSArray *labels = @[ NSLocalizedString(@"Sleep", @""), NSLocalizedString(@"Restart", @""), NSLocalizedString(@"Shut Down", @"") ];
-    NSDictionary *attrs = @{ NSFontAttributeName: font(@"Inter-Regular", 12), NSForegroundColorAttributeName: white(1),
-                             NSShadowAttributeName: textShadow(2, .25) };
+    NSDictionary *attrs = @{ NSFontAttributeName: LWFont(@"Inter-Regular", 12), NSForegroundColorAttributeName: LWWhite(1),
+                             NSShadowAttributeName: LWTextShadow(2, .25) };
     CGFloat widths[3], total = 2 * 34, x, y = floor(NSHeight(b) * .95 - 36 - 6 - 15);
 
     // the demo's flex row: each button as wide as its label, 34px between them
@@ -701,9 +526,9 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     NSDictionary *sv = [NSDictionary dictionaryWithContentsOfFile:@"/System/Library/CoreServices/SystemVersion.plist"];
     NSString *host = [[[NSProcessInfo processInfo] hostName] componentsSeparatedByString:@"."][0];
     NSString *text = [NSString stringWithFormat:@"%@ %@ · %@", sv[@"ProductName"] ?: @"PureDarwin",
-                                                sv[@"ProductVersion"] ?: @"", host ?: @"puredarwin"];
-    NSDictionary *attrs = @{ NSFontAttributeName: font(@"Inter-Regular", 11), NSForegroundColorAttributeName: white(.78),
-                             NSShadowAttributeName: textShadow(2, .25) };
+                                                sv[@"ProductUserVisibleVersion"] ?: sv[@"ProductVersion"] ?: @"", host ?: @"puredarwin"];
+    NSDictionary *attrs = @{ NSFontAttributeName: LWFont(@"Inter-Regular", 11), NSForegroundColorAttributeName: LWWhite(.78),
+                             NSShadowAttributeName: LWTextShadow(2, .25) };
 
     [text drawAtPoint:NSMakePoint(14, NSHeight([self bounds]) - 12 - 13) withAttributes:attrs];
 }
@@ -768,8 +593,7 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     if (_busy || _lockedUntil != nil)
         return;
     if (c == '\r' || c == 3) {
-        if ([_password length])
-            [_target performSelector:_action withObject:self];
+        [_target performSelector:_action withObject:self];
     } else if (c == 127 || c == 8) {
         if ([_password length])
             [_password deleteCharactersInRange:NSMakeRange([_password length] - 1, 1)];
@@ -809,14 +633,122 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
 }
 @end
 
+// the other screens show the login wall too, so nothing of the last session or the bare framebuffer shows there
+@interface LoginBackdrop : NSView {
+@public
+    LoginView *_login;
+}
+@end
+
+@implementation LoginBackdrop
+- (BOOL)isOpaque
+{
+    return YES;
+}
+
+- (void)drawRect:(NSRect)dirty
+{
+    [_login drawWallInRect:[self bounds]];
+}
+@end
+
 @interface LoginController : NSObject {
     NSWindow *_window;
     LoginView *_view;
+    NSMutableArray *_backdrops;
     pid_t _session;
     dispatch_source_t _watch, _usersWatch;
     uid_t _sessionUid;
+    // first boot: 1 while the password is chosen, 2 while it is confirmed
+    int _setup;
+    NSString *_chosen;
+    // the fingerprint check running in the background, and when to start the next one
+    int _fpCancel[2];
+    BOOL _fpRunning;
+    NSString *_fpArmed;
+    NSDate *_fpNext;
+    // what every process of the session carries in its environment
+    char _mark[64];
+    dispatch_source_t _ending;
 }
 @end
+
+// a process belongs to the session when its environment holds the session's mark
+static BOOL hasMark(pid_t pid, const char *mark)
+{
+    static char *buf;
+    static size_t cap;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t len, want = strlen(mark);
+    int argc;
+    char *p, *end;
+
+    if (buf == NULL) {
+        int m[2] = { CTL_KERN, KERN_ARGMAX }, argmax = 0;
+        size_t size = sizeof(argmax);
+
+        cap = sysctl(m, 2, &argmax, &size, NULL, 0) == 0 && argmax > 0 ? (size_t)argmax : 256 * 1024;
+        buf = malloc(cap);
+        if (buf == NULL)
+            return NO;
+    }
+    len = cap;
+    if (sysctl(mib, 3, buf, &len, NULL, 0) != 0 || len < sizeof(argc))
+        return NO;
+    memcpy(&argc, buf, sizeof(argc));
+    p = buf + sizeof(argc);
+    end = buf + len;
+    // the executable's path and its padding, the arguments, then the environment
+    while (p < end && *p)
+        p++;
+    while (p < end && !*p)
+        p++;
+    for (; p < end && argc > 0; argc--)
+        p += strnlen(p, end - p) + 1;
+    while (p < end && *p) {
+        size_t n = strnlen(p, end - p);
+
+        if (n == want && memcmp(p, mark, n) == 0)
+            return YES;
+        p += n + 1;
+    }
+    return NO;
+}
+
+// sends sig to every process of the session and returns how many are left, sig 0 only counts them
+static int signalSession(uid_t uid, pid_t sid, const char *mark, int sig)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)uid };
+    struct kinfo_proc *procs;
+    size_t len = 0;
+    int left = 0;
+
+    if (uid == 0 || sysctl(mib, 4, NULL, &len, NULL, 0) != 0)
+        return 0;
+    len += 32 * sizeof(*procs);
+    procs = malloc(len);
+    if (procs == NULL)
+        return 0;
+    if (sysctl(mib, 4, procs, &len, NULL, 0) != 0) {
+        free(procs);
+        return 0;
+    }
+    for (size_t i = 0; i < len / sizeof(*procs); i++) {
+        pid_t pid = procs[i].kp_proc.p_pid;
+
+        // the person's launchd outlives the session, as it does on macOS
+        if (pid <= 1 || pid == getpid() || procs[i].kp_proc.p_stat == SZOMB ||
+            strcmp(procs[i].kp_proc.p_comm, "launchd") == 0)
+            continue;
+        if ((sid > 0 && getsid(pid) == sid) || hasMark(pid, mark)) {
+            if (sig != 0)
+                kill(pid, sig);
+            left++;
+        }
+    }
+    free(procs);
+    return left;
+}
 
 @implementation LoginController
 
@@ -844,6 +776,41 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [prefs writeToFile:LOGIN_PREFS atomically:YES];
 }
 
+// Log Out as on macOS: every app of the session is asked to quit, whatever is left after a few seconds is
+// killed, and only then does done run. sid is the session's setsid, 0 when unknown
+- (void)endSessionOf:(uid_t)uid sid:(pid_t)sid mark:(const char *)mark then:(void (^)(void))done
+{
+    __block int ticks = 0;
+    char *m = strdup(mark);
+
+    if (m == NULL || signalSession(uid, sid, m, SIGTERM) == 0) {
+        free(m);
+        done();
+        return;
+    }
+    done = [done copy];
+    _ending = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(_ending, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC,
+                              50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_ending, ^{
+        ticks++;
+        // five seconds to quit, then two more for the kill to land
+        int left = signalSession(uid, sid, m, ticks == 20 ? SIGKILL : 0);
+
+        if (left > 0 && ticks < 28)
+            return;
+        if (left > 0)
+            fprintf(stderr, "loginwindow: %d processes of the session would not end\n", left);
+        dispatch_source_cancel(_ending);
+        dispatch_release(_ending);
+        _ending = NULL;
+        free(m);
+        done();
+        [done release];
+    });
+    dispatch_resume(_ending);
+}
+
 - (void)sessionEnded
 {
     int status;
@@ -853,11 +820,81 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
         dispatch_release(_watch);
         _watch = NULL;
     }
+    if (_ending != NULL)
+        return;
     waitpid(_session, &status, WNOHANG);
-    _session = 0;
+    [self endSessionOf:_sessionUid sid:_session mark:_mark then:^{
+        _session = 0;
+        _mark[0] = '\0';
+        unlink(SESSION_FILE);
+        [self showLogin];
+    }];
+}
+
+// one backdrop window per screen the login window isn't on, rebuilt when screens come and go
+- (void)rebuildBackdrops
+{
+    BOOL shown = [_window isVisible];
+
+    for (NSWindow *w in _backdrops)
+        [w orderOut:nil];
+    [_backdrops removeAllObjects];
+    if (_backdrops == nil)
+        _backdrops = [[NSMutableArray alloc] init];
+    for (NSScreen *s in [NSScreen screens]) {
+        NSRect f = [s frame];
+        NSWindow *w;
+        LoginBackdrop *v;
+
+        if (NSWidth(f) < 100 || NSEqualRects(f, [_window frame]))
+            continue;
+        w = [[NSWindow alloc] initWithContentRect:f styleMask:NSBorderlessWindowMask backing:NSBackingStoreBuffered defer:NO];
+        v = [[LoginBackdrop alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(f), NSHeight(f))];
+        v->_login = _view;
+        // just under the login window's level: still over everything else, but not a screen saver level window,
+        // which would take the keyboard away from the password field
+        [w setLevel:NSScreenSaverWindowLevel - 1];
+        [w setContentView:v];
+        [w setReleasedWhenClosed:NO];
+        [v release];
+        [_backdrops addObject:w];
+        [w release];
+        if (shown)
+            [w orderFront:nil];
+    }
+}
+
+- (void)showBackdrops:(BOOL)show
+{
+    for (NSWindow *w in _backdrops) {
+        if (show) {
+            [[w contentView] setNeedsDisplay:YES];
+            [w orderFront:nil];
+        } else {
+            [w orderOut:nil];
+        }
+    }
+}
+
+- (void)screensChanged:(NSNotification *)note
+{
+    NSRect screen = [[NSScreen mainScreen] frame];
+
+    if (NSWidth(screen) >= 100 && !NSEqualRects(screen, [_window frame])) {
+        [_window setFrame:screen display:NO];
+        [_view setFrame:NSMakeRect(0, 0, NSWidth(screen), NSHeight(screen))];
+        [_view setNeedsDisplay:YES];
+    }
+    [self rebuildBackdrops];
+}
+
+- (void)showLogin
+{
+    SCDynamicStoreSetConsoleUser(NULL, NULL, 0, 0);
     [self lendDisplayTo:0 gid:0];
     [_view reset];
     [_view loadLook];
+    [self showBackdrops:YES];
     [_window orderFront:nil];
     [_window makeKeyWindow];
     [_window makeFirstResponder:_view];
@@ -893,7 +930,9 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     envp[5] = envRuntime;
     envp[6] = envDisplay;
     envp[7] = (char *)"LANG=en_US.UTF-8";
-    envp[8] = NULL;
+    snprintf(_mark, sizeof(_mark), SESSION_KEY "%08x%08x", arc4random(), arc4random());
+    envp[8] = _mark;
+    envp[9] = NULL;
 
     pid = fork();
     if (pid < 0) {
@@ -915,6 +954,14 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     }
     _session = pid;
     _sessionUid = p->uid;
+    // a loginwindow started after this one dies ends the session from here
+    FILE *f = fopen(SESSION_FILE, "w");
+    if (f != NULL) {
+        fprintf(f, "%u %d %s\n", (unsigned)p->uid, (int)pid, _mark);
+        fclose(f);
+    }
+    // the console user is who diskarbitrationd mounts new media for
+    SCDynamicStoreSetConsoleUser(NULL, user, p->uid, p->gid);
     _watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
     dispatch_source_set_event_handler(_watch, ^{ [self sessionEnded]; });
     dispatch_resume(_watch);
@@ -924,6 +971,7 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
 - (void)finishLogin:(Person *)p
 {
     [_window orderOut:nil];
+    [self showBackdrops:NO];
     [_view->_fadeStart release];
     _view->_fadeStart = nil;
     // nothing animates on the hidden screen while the person works
@@ -946,6 +994,15 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [_view->_password setString:@""];
     _view->_busy = NO;
     if (ok) {
+        NSString *account = [[p->account copy] autorelease];
+
+        // a correct password ends any fingerprint check and clears the run of failed ones
+        [self cancelFingerprint];
+        [_fpNext release];
+        _fpNext = nil;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            fp_password_ok([account UTF8String]);
+        });
         _view->_tries = 0;
         [self rememberPerson:p];
         _view->_busy = YES;
@@ -969,11 +1026,118 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     }
 }
 
+// Fingerprints: when the shown account has a finger enrolled, fingerprintd checks a swipe in the background
+// while the password field stays live. Only fingerprintd's explicit match for that same account logs in;
+// any error, timeout, lockout or a missing service leaves the password as the way in.
+- (void)cancelFingerprint
+{
+    if (_fpRunning && _fpCancel[1] >= 0)
+        write(_fpCancel[1], "x", 1);
+}
+
+- (void)fingerprintDone:(NSString *)account match:(BOOL)match result:(NSString *)result had:(BOOL)had
+{
+    Person *p = [_view person];
+    BOOL same = p != nil && [p->account isEqualToString:account] && !_view->_busy && _session == 0 && _setup == 0 &&
+        [_window isVisible];
+    NSTimeInterval again = 30;
+
+    close(_fpCancel[0]);
+    close(_fpCancel[1]);
+    _fpCancel[0] = _fpCancel[1] = -1;
+    _fpRunning = NO;
+    if (had && match && same) {
+        _view->_tries = 0;
+        [_view->_password setString:@""];
+        [self rememberPerson:p];
+        _view->_busy = YES;
+        _view->_fadeStart = [[NSDate date] retain];
+        [_view startAnimating];
+        [self performSelector:@selector(finishLogin:) withObject:p afterDelay:0.55];
+        return;
+    }
+    if (had && [result isEqualToString:@"nomatch"]) {
+        if (same)
+            [_view say:NSLocalizedString(@"Fingerprint not recognized", @"") bad:YES];
+        again = 2;
+    } else if (had && [result isEqualToString:@"locked"]) {
+        if (same)
+            [_view say:NSLocalizedString(@"Too many fingerprint tries. Use your password.", @"") bad:YES];
+        again = 24 * 3600;
+    } else if (had && ([result isEqualToString:@"retry"] || [result isEqualToString:@"busy"])) {
+        again = 2;
+    }
+    [_fpNext release];
+    _fpNext = [[NSDate dateWithTimeIntervalSinceNow:again] retain];
+}
+
+- (void)startFingerprint:(Person *)p
+{
+    NSString *account = [[p->account copy] autorelease];
+    int cancel;
+
+    if (pipe(_fpCancel) != 0) {
+        _fpCancel[0] = _fpCancel[1] = -1;
+        return;
+    }
+    fcntl(_fpCancel[0], F_SETFD, FD_CLOEXEC);
+    fcntl(_fpCancel[1], F_SETFD, FD_CLOEXEC);
+    cancel = _fpCancel[0];
+    _fpRunning = YES;
+    [_fpArmed release];
+    _fpArmed = [account retain];
+    [account retain];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        char result[32] = "", prompt[256] = "";
+        // the reader's own sentence: swipe or press, said the way that reader needs it
+        BOOL had = fp_has_finger([account UTF8String]) != 0 && fp_prompt(prompt, sizeof(prompt)) == 0;
+        BOOL match = NO;
+
+        if (had) {
+            NSString *text = [[NSString alloc] initWithUTF8String:prompt];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                Person *now = [_view person];
+                if (_fpRunning && now != nil && [now->account isEqualToString:account] && !_view->_busy)
+                    [_view say:text bad:NO];
+                [text release];
+            });
+            match = fp_verify_result([account UTF8String], 40, cancel, result, sizeof(result)) != 0;
+        }
+        NSString *r = [[NSString alloc] initWithUTF8String:result];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self fingerprintDone:account match:match result:r had:had];
+            [r release];
+            [account release];
+        });
+    });
+}
+
+- (void)fingerprintTick:(NSTimer *)timer
+{
+    Person *p = [_view person];
+    BOOL idle = p != nil && _session == 0 && _setup == 0 && !_view->_busy && [_window isVisible];
+
+    if (_fpRunning) {
+        if (!idle || ![p->account isEqualToString:_fpArmed])
+            [self cancelFingerprint];
+        return;
+    }
+    if (!idle)
+        return;
+    if ([p->account isEqualToString:_fpArmed] && _fpNext != nil && [_fpNext timeIntervalSinceNow] > 0)
+        return;
+    [self startFingerprint:p];
+}
+
 - (void)submit:(LoginView *)view
 {
     Person *p = [view person];
 
-    if (p == nil || view->_busy || view->_lockedUntil != nil || [view->_password length] == 0)
+    if (_setup != 0 && p != nil && !view->_busy) {
+        [self setupStep:p];
+        return;
+    }
+    if (p == nil || view->_busy || view->_lockedUntil != nil)
         return;
     view->_busy = YES;
     [view startAnimating];
@@ -1029,6 +1193,44 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [_view setNeedsDisplay:YES];
 }
 
+// Restart or Shut Down from the session: its apps are asked to quit as on Log Out, then the machine goes down
+- (void)powerRequest:(int)token flag:(const char *)flag
+{
+    uint64_t state = 0;
+    unsigned long long key;
+    char *end;
+
+    if (_session == 0 || _ending != NULL || notify_get_state(token, &state) != 0)
+        return;
+    key = strtoull(_mark + strlen(SESSION_KEY), &end, 16);
+    if (state == 0 || state != (uint64_t)key)
+        return;
+    if (_watch != NULL) {
+        dispatch_source_cancel(_watch);
+        dispatch_release(_watch);
+        _watch = NULL;
+    }
+    [self endSessionOf:_sessionUid sid:_session mark:_mark then:^{
+        _session = 0;
+        _mark[0] = '\0';
+        unlink(SESSION_FILE);
+        sync();
+        [self power:flag];
+    }];
+}
+
+- (void)watchPowerRequests
+{
+    int token;
+
+    notify_register_dispatch(POWER_RESTART_NOTIFY, &token, dispatch_get_main_queue(), ^(int t) {
+        [self powerRequest:t flag:"-r"];
+    });
+    notify_register_dispatch(POWER_SHUTDOWN_NOTIFY, &token, dispatch_get_main_queue(), ^(int t) {
+        [self powerRequest:t flag:"-h"];
+    });
+}
+
 // every add, delete and rewrite renames a plist into the users folder, which writes the folder
 - (void)watchUsers
 {
@@ -1070,9 +1272,163 @@ static void boxColumns(unsigned char *px, int w, int h, int stride, int r)
     [_window setLevel:NSScreenSaverWindowLevel];
     [_window setContentView:_view];
     [_window makeFirstResponder:_view];
-    [_window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    [self rebuildBackdrops];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(screensChanged:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [self watchUsers];
+    [self watchPowerRequests];
+    _fpCancel[0] = _fpCancel[1] = -1;
+    [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(fingerprintTick:) userInfo:nil repeats:YES];
+    [self endLeftoverSession];
+}
+
+// a session the last loginwindow started is still running when this one comes up after a crash,
+// it ends before the login screen shows so none of its windows stay over it
+- (void)endLeftoverSession
+{
+    unsigned uid = 0;
+    int sid = 0;
+    char mark[64] = "";
+    FILE *f = fopen(SESSION_FILE, "r");
+
+    if (f != NULL) {
+        if (fscanf(f, "%u %d %63s", &uid, &sid, mark) != 3)
+            uid = 0;
+        fclose(f);
+    }
+    if (uid != 0)
+        fprintf(stderr, "loginwindow: ending the session left by the last loginwindow\n");
+    [self endSessionOf:(uid_t)uid sid:(pid_t)sid mark:mark then:^{
+        unlink(SESSION_FILE);
+        [self showBackdrops:YES];
+        [_window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self autoLogin];
+    }];
+}
+
+- (void)setupPrompt:(int)step hint:(NSString *)hint bad:(BOOL)bad
+{
+    _setup = step;
+    [_view->_placeholder release];
+    _view->_placeholder = [(step == 1 ? NSLocalizedString(@"New Password", @"") : NSLocalizedString(@"Verify Password", @"")) retain];
+    [_view->_password setString:@""];
+    [_view say:hint bad:bad];
+    [_view setNeedsDisplay:YES];
+}
+
+// the first boot's password, set the way passwd and dscl set it, then the session starts
+- (void)setupStep:(Person *)p
+{
+    NSString *typed = [[_view->_password copy] autorelease];
+    CFMutableDictionaryRef rec;
+    int ok, fd;
+
+    if (_setup == 1) {
+        if ([typed length] == 0) {
+            [_view shake];
+            return;
+        }
+        [_chosen release];
+        _chosen = [typed retain];
+        [self setupPrompt:2 hint:NSLocalizedString(@"Type it again to verify.", @"") bad:NO];
+        return;
+    }
+    if (![typed isEqualToString:_chosen]) {
+        [_view shake];
+        [self setupPrompt:1 hint:NSLocalizedString(@"The passwords don't match.", @"") bad:YES];
+        return;
+    }
+    rec = pda_copy_user([p->account UTF8String]);
+    ok = rec != NULL && pda_set_password(rec, [_chosen UTF8String]) == 0 && pda_write_user(rec) == 0;
+    if (rec)
+        CFRelease(rec);
+    [_chosen release];
+    _chosen = nil;
+    if (!ok) {
+        [self setupPrompt:1 hint:NSLocalizedString(@"The password couldn't be saved.", @"") bad:YES];
+        return;
+    }
+    fd = open(SETUP_DONE, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0)
+        close(fd);
+    fd = open(AUTOLOGIN_DONE, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0)
+        close(fd);
+    _setup = 0;
+    [_view->_placeholder release];
+    _view->_placeholder = nil;
+    [_view->_password setString:@""];
+    [self rememberPerson:p];
+    [self finishLogin:p];
+}
+
+// test images only: boot-arg pd_test_password=PW sets the startup account's first password and marks setup done,
+// so automated runs get past first boot. Without the boot-arg nothing changes
+- (BOOL)presetSetupFor:(Person *)p
+{
+    static const char key[] = "pd_test_password=";
+    char args[1024], pw[128];
+    size_t len = sizeof(args) - 1, n;
+    const char *v;
+    CFMutableDictionaryRef rec;
+    int ok, fd;
+
+    if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0)
+        return NO;
+    args[len] = '\0';
+    for (v = args; (v = strstr(v, key)) != NULL; v += 1)
+        if (v == args || v[-1] == ' ')
+            break;
+    if (v == NULL)
+        return NO;
+    v += sizeof(key) - 1;
+    n = strcspn(v, " ");
+    if (n == 0 || n >= sizeof(pw))
+        return NO;
+    memcpy(pw, v, n);
+    pw[n] = '\0';
+    rec = pda_copy_user([p->account UTF8String]);
+    ok = rec != NULL && pda_set_password(rec, pw) == 0 && pda_write_user(rec) == 0;
+    if (rec)
+        CFRelease(rec);
+    if (!ok)
+        return NO;
+    fd = open(SETUP_DONE, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0)
+        return NO;
+    close(fd);
+    return YES;
+}
+
+// the startup account goes straight to its session, at the first screen of a boot only
+- (void)autoLogin
+{
+    NSString *name = [NSDictionary dictionaryWithContentsOfFile:AUTOLOGIN_PREFS][@"autoLoginUser"];
+    int fd;
+
+    if (name == nil)
+        return;
+    for (NSUInteger i = 0; i < [_view->_people count]; i++) {
+        Person *p = _view->_people[i];
+
+        if (![p->account isEqualToString:name])
+            continue;
+        if (access(SETUP_DONE, F_OK) != 0 && ![self presetSetupFor:p]) {
+            _view->_current = i;
+            [_view loadLook];
+            [self setupPrompt:1 hint:NSLocalizedString(@"Choose a password for this account.", @"") bad:NO];
+            return;
+        }
+        fd = open(AUTOLOGIN_DONE, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd < 0)
+            return;
+        close(fd);
+        _view->_current = i;
+        [self rememberPerson:p];
+        [self finishLogin:p];
+        return;
+    }
 }
 
 @end
@@ -1084,7 +1440,11 @@ static void crashed(int sig, siginfo_t *info, void *context)
     int count = backtrace(frames, 48);
 
     ucontext_t *uc = context;
+#if defined(__arm64__)
+    void *pc = (void *)uc->uc_mcontext->__ss.__pc;
+#else
     void *pc = (void *)uc->uc_mcontext->__ss.__rip;
+#endif
     Dl_info at;
 
     fprintf(stderr, "loginwindow: signal %d at %p\n", sig, info->si_addr);
@@ -1094,7 +1454,11 @@ static void crashed(int sig, siginfo_t *info, void *context)
     else
         fprintf(stderr, "  pc %p\n", pc);
     // callers from the saved frame pointers
+#if defined(__arm64__)
+    void **fp = (void **)uc->uc_mcontext->__ss.__fp;
+#else
     void **fp = (void **)uc->uc_mcontext->__ss.__rbp;
+#endif
 
     for (int i = 0; i < 16 && fp != NULL && ((uintptr_t)fp & 7) == 0; i++) {
         void *ret = fp[1];

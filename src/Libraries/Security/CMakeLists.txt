@@ -110,13 +110,22 @@ target_sources(Security PRIVATE
     compat/pd_coreauthd.c
     compat/pd_libaks_acl.c
     compat/pd_security_unvendored.c
-    compat/pd_security_codesign.c
+    compat/pd_legacy_keychain.c
+    compat/pd_security_macos_extras.c
+    compat/pd_security_codesign_misc.c
+    compat/pd_cdsa_legacy.c
+    compat/pd_cdsa_modules.c
     compat/pd_securetransport.c
+    compat/pd_sec_protocol.m
     compat/pd_pkcs12.c
+    compat/pd_security_identity.c
     compat/pd_cms.c
     compat/pd_security_macos_trust.c
     compat/pd_authsession.c
+    compat/pd_security_legacy.c
 )
+
+set_source_files_properties(compat/pd_sec_protocol.m PROPERTIES COMPILE_OPTIONS -fno-objc-arc)
 
 target_include_directories(Security PRIVATE
     ${_sec_farm}
@@ -279,6 +288,10 @@ target_link_libraries(Security PRIVATE
 
 add_dependencies(Security libc_features libSystem_B_stub dyld libsystem_kernel_static)
 
+if(PUREDARWIN_LIBCXX_PREFIX)
+    include(cdsa55471.cmake)
+endif()
+
 install(TARGETS Security
     DESTINATION System/Library/Frameworks/Security.framework/Versions/A
     COMPONENT BaseSystem)
@@ -379,8 +392,40 @@ pd_trust_executable(trustd
     ${_sec}/OSX/sec/ipc/server_entitlement_helpers.c
     ${_sec}/OSX/sec/ipc/util.m)
 pd_trust_executable(pdtlscheck tools/pdtlscheck.c)
+pd_trust_executable(pdcodecheck tools/pdcodecheck.c)
+# security(1), the keychain password commands, as security_tool since Security is the framework's target
+pd_trust_executable(security_tool tools/security.c)
+set_target_properties(security_tool PROPERTIES OUTPUT_NAME security)
 # until libsandbox compiles com.apple.trustd.sb, trustd skips its own sandbox_init
 target_compile_definitions(trustd PRIVATE PUREDARWIN_TRUSTD_UNSANDBOXED=1)
 
 install(TARGETS trustd DESTINATION usr/libexec COMPONENT BaseSystem)
 install(TARGETS pdtlscheck DESTINATION usr/bin COMPONENT BaseSystem)
+install(TARGETS pdcodecheck DESTINATION usr/bin COMPONENT BaseSystem)
+install(TARGETS security_tool DESTINATION usr/bin COMPONENT BaseSystem)
+
+# secd, the keychain item daemon: Apple's item server and SQLite store behind a PureDarwin XPC front
+# end, with a software keybag in place of AppleKeyStore, see secd/pd_soft_keybag.c
+set(_secd_server ${_sec}/keychain/securityd)
+pd_trust_executable(secd
+    secd/secd.c
+    secd/pd_soft_keybag.c
+    secd/pd_secd_stubs.c
+    ${_secd_server}/SecItemServer.c
+    ${_secd_server}/SecItemDb.c
+    ${_secd_server}/SecDbItem.c
+    ${_secd_server}/SecDbQuery.c
+    ${_secd_server}/SecItemSchema.c
+    ${_secd_server}/SecKeybagSupport.c
+    ${_secd_server}/SecDbKeychainItem.m
+    ${_sec}/OSX/sec/ipc/server_entitlement_helpers.c
+    ${_sec}/OSX/sec/ipc/util.m)
+target_include_directories(secd PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/secd/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/${_sec}/keychain/securityd
+    ${CMAKE_CURRENT_SOURCE_DIR}/${_sec}/OSX/sec/SharedWebCredential)
+target_compile_definitions(secd PRIVATE
+    SECD_SERVER=1 SECUREOBJECTSYNC=0 OCTAGON=0 SHAREDWEBCREDENTIALS=0
+    PUREDARWIN_SOFT_KEYBAG=1 PUREDARWIN_SECD_LEGACY_ITEMS=1)
+target_compile_options(secd PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+install(TARGETS secd DESTINATION usr/libexec COMPONENT BaseSystem)

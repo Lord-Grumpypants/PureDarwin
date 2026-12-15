@@ -130,6 +130,7 @@ extern int gL1CacheEnabled;
 #include "launch_internal.h"
 #include "bootstrap.h"
 #include "bootstrap_priv.h"
+#include "pd_xpc_lookup.h"
 #include "vproc.h"
 #include "vproc_internal.h"
 
@@ -147,6 +148,9 @@ extern int gL1CacheEnabled;
 #include "mach_excServer.h"
 
 #include "shim.h"
+#include "pd_role_root.h"
+
+static void pd_role_child_fail(const char *why);
 
 #define POSIX_SPAWN_IOS_INTERACTIVE 0
 
@@ -504,6 +508,15 @@ struct suspended_peruser {
 struct job_s {
 	// MUST be first element of this structure.
 	kq_callback kqjob_callback;
+	// why the next start happens, and why the running instance started
+	const char *start_reason;
+	const char *last_start_reason;
+	// an app's XPC service goes away with the app
+	pid_t owner_pid;
+	// an app's bundled service launchd starts as root after pd_role_verify, NULL for every other job
+	struct pd_role_target *pd_role;
+	char *pd_role_service;
+	uid_t pd_role_uid;
 	LIST_ENTRY(job_s) sle;
 	LIST_ENTRY(job_s) subjob_sle;
 	LIST_ENTRY(job_s) needing_session_sle;
@@ -789,6 +802,7 @@ static bool job_useless(job_t j);
 static bool job_keepalive(job_t j);
 static void job_dispatch_curious_jobs(job_t j);
 static void job_start(job_t j);
+static void jobmgr_release_owned_jobs(jobmgr_t jm, pid_t owner);
 static void job_start_child(job_t j) __attribute__((noreturn));
 static void job_setup_attributes(job_t j);
 static bool job_setup_machport(job_t j);
@@ -815,7 +829,6 @@ static void job_logv(job_t j, int pri, int err, const char *msg, va_list ap) __a
 static void job_log_error(job_t j, int pri, const char *msg, ...) __attribute__((format(printf, 3, 4)));
 static bool job_log_bug(_SIMPLE_STRING asl_message, void *ctx, const char *message);
 static void job_log_perf_statistics(job_t j, struct rusage_info_v1 *ri, int64_t exit_status);
-static void pd_core_phase(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #if HAVE_SYSTEMSTATS
 static void job_log_systemstats(pid_t pid, uint64_t uniqueid, uint64_t parent_uniqueid, pid_t req_pid, uint64_t req_uniqueid, const char *name, struct rusage_info_v1 *ri, int64_t exit_status);
 #endif
@@ -1085,6 +1098,9 @@ job_export(job_t j)
 	}
 	if ((tmp = launch_data_new_integer(status))) {
 		launch_data_dict_insert(r, tmp, LAUNCH_JOBKEY_LASTEXITSTATUS);
+	}
+	if (j->p && j->last_start_reason && (tmp = launch_data_new_string(j->last_start_reason))) {
+		launch_data_dict_insert(r, tmp, LAUNCH_JOBKEY_PRIVATE_START_REASON);
 	}
 
 	if (j->p && (tmp = launch_data_new_integer(j->p))) {
@@ -1599,6 +1615,8 @@ job_remove(job_t j)
 
 	job_log(j, LOG_DEBUG, "Removed");
 
+	free(j->pd_role);
+	free(j->pd_role_service);
 	j->kqjob_callback = (kq_callback)0x8badf00d;
 	free(j);
 }
@@ -2770,6 +2788,11 @@ void
 job_import_integer(job_t j, const char *key, long long value)
 {
 	switch (key[0]) {
+	case '_':
+		if (strcasecmp(key, LAUNCH_JOBKEY_PRIVATE_OWNER_PID) == 0) {
+			j->owner_pid = (pid_t)value;
+		}
+		break;
 	case 'a':
 	case 'A':
 #if TARGET_OS_EMBEDDED
@@ -3437,11 +3460,9 @@ job_mig_intran(mach_port_t p)
 	jr = job_mig_intran2(root_jobmgr, p, ldc->pid);
 
 	if (!jr) {
-		pd_core_phase("job_mig_intran miss port=0x%x pid=%d uid=%u euid=%u", p, ldc->pid, ldc->uid, ldc->euid);
 		struct proc_bsdshortinfo proc;
 		if (proc_pidinfo(ldc->pid, PROC_PIDT_SHORTBSDINFO, 1, &proc, PROC_PIDT_SHORTBSDINFO_SIZE) > 0) {
 			jr = jobmgr_find_by_pid_deep(root_jobmgr, ldc->pid, true);
-			pd_core_phase("job_mig_intran pid fallback pid=%d job=%s", ldc->pid, jr ? jr->label : "(null)");
 		} else {
 			if (errno != ESRCH) {
 				(void)jobmgr_assumes_zero(root_jobmgr, errno);
@@ -3600,6 +3621,10 @@ job_reap(job_t j)
 	bool is_system_bootstrapper = ((j->is_bootstrapper && pid1_magic) && !j->mgr->parentmgr);
 
 	job_log(j, LOG_DEBUG, "Reaping");
+
+	if (j->anonymous && j->p) {
+		jobmgr_release_owned_jobs(root_jobmgr, j->p);
+	}
 
 	if (unlikely(j->weird_bootstrap)) {
 		int64_t junk = 0;
@@ -4016,6 +4041,11 @@ job_dispatch(job_t j, bool kickstart)
 
 		if (kickstart || job_keepalive(j)) {
 			job_log(j, LOG_DEBUG, "%starting job", kickstart ? "Kicks" : "S");
+			if (j->start_reason == NULL) {
+				j->start_reason = kickstart ? "kickstart" : "speculative";
+			}
+			j->last_start_reason = j->start_reason;
+			j->start_reason = NULL;
 			job_start(j);
 		} else {
 			job_log(j, LOG_DEBUG, "Watching job.");
@@ -4187,9 +4217,31 @@ job_callback_proc(job_t j, struct kevent *kev)
 	}
 }
 
+// Jobs another process submitted for itself, removed off the reap path
+static void
+jobmgr_release_owned_jobs(jobmgr_t jm, pid_t owner)
+{
+	jobmgr_t jmi;
+	job_t ji;
+	SLIST_FOREACH(jmi, &jm->submgrs, sle) {
+		jobmgr_release_owned_jobs(jmi, owner);
+	}
+	LIST_FOREACH(ji, &jm->jobs, sle) {
+		if (ji->owner_pid == owner) {
+			ji->owner_pid = 0;
+			(void)job_assumes_zero_p(ji, kevent_mod((uintptr_t)&ji->owner_pid, EVFILT_TIMER, EV_ADD|EV_ONESHOT, NOTE_SECONDS, 1, ji));
+		}
+	}
+}
+
 void
 job_callback_timer(job_t j, void *ident)
 {
+	if (&j->owner_pid == ident) {
+		job_log(j, LOG_DEBUG, "Owner exited, removing.");
+		job_remove(j);
+		return;
+	}
 	if (j == ident) {
 		job_log(j, LOG_DEBUG, "j == ident (%p)", ident);
 		job_dispatch(j, true);
@@ -4198,6 +4250,7 @@ job_callback_timer(job_t j, void *ident)
 		job_dispatch(j, false);
 	} else if (&j->start_interval == ident) {
 		job_log(j, LOG_DEBUG, "&j->start_interval == ident (%p)", ident);
+		j->start_reason = "interval";
 		j->start_pending = true;
 		job_dispatch(j, false);
 	} else if (&j->exit_timeout == ident) {
@@ -4403,6 +4456,7 @@ job_callback(void *obj, struct kevent *kev)
 	case EVFILT_READ:
 		return job_callback_read(j, (int) kev->ident);
 	case EVFILT_MACHPORT:
+		j->start_reason = "ipc (mach)";
 		return (void)job_dispatch(j, true);
 	default:
 		job_log(j, LOG_ERR, "Unrecognized job callback filter: %hd", kev->filter);
@@ -4428,7 +4482,6 @@ job_start(job_t j)
 		job_log(j, LOG_DEBUG, "Already started");
 		return;
 	}
-	pd_core_phase("job_start(%s): begin", j->label);
 
 	if (!LIST_EMPTY(&j->mgr->attaches)) {
 		job_log(j, LOG_DEBUG, "Looking for attachments for job: %s", j->label);
@@ -4464,10 +4517,8 @@ job_start(job_t j)
 
 	(void)job_assumes_zero_p(j, socketpair(AF_UNIX, SOCK_STREAM, 0, execspair));
 
-	pd_core_phase("job_start(%s): before runtime_fork", j->label);
 	switch (c = runtime_fork(j->weird_bootstrap ? j->j_port : j->mgr->jm_port)) {
 	case -1:
-		pd_core_phase("job_start(%s): runtime_fork failed errno=%d", j->label, errno);
 		job_log_error(j, LOG_ERR, "fork() failed, will try again in one second");
 		(void)job_assumes_zero_p(j, kevent_mod((uintptr_t)j, EVFILT_TIMER, EV_ADD|EV_ONESHOT, NOTE_SECONDS, 1, j));
 		job_ignore(j);
@@ -4480,31 +4531,27 @@ job_start(job_t j)
 		}
 		break;
 	case 0:
-		pd_core_phase("job_start(%s): child after runtime_fork", j->label);
-		if (!bootstrap_port) {
-			pd_core_phase("job_start(%s): child bootstrap_init", j->label);
-			bootstrap_init();
-		}
+		// runtime_fork installed the job manager's bootstrap port.
+		bootstrap_init();
 		if (unlikely(_vproc_post_fork_ping())) {
-			pd_core_phase("job_start(%s): child _vproc_post_fork_ping failed", j->label);
 			_exit(EXIT_FAILURE);
 		}
 
 		(void)job_assumes_zero(j, runtime_close(execspair[0]));
 		// wait for our parent to say they've attached a kevent to us
-		pd_core_phase("job_start(%s): child waiting for uncork", j->label);
 		read(_fd(execspair[1]), &c, sizeof(c));
-		pd_core_phase("job_start(%s): child uncorked", j->label);
 
 		if (sipc) {
 			(void)job_assumes_zero(j, runtime_close(spair[0]));
 			snprintf(nbuf, sizeof(nbuf), "%d", spair[1]);
 			setenv(LAUNCHD_TRUSTED_FD_ENV, nbuf, 1);
 		}
+		if (j->pd_role) {
+			pd_role_child_exec(j->pd_role, j->pd_role_service, j->label, pd_role_child_fail);
+		}
 		job_start_child(j);
 		break;
 	default:
-		pd_core_phase("job_start(%s): parent forked pid=%d", j->label, c);
 		j->start_time = runtime_get_opaque_time();
 
 		job_log(j, LOG_DEBUG, "Started as PID: %u", c);
@@ -4614,6 +4661,8 @@ job_start_child(job_t j)
 
 	(void)job_assumes_zero(j, posix_spawnattr_init(&spattr));
 
+	// every service learns its label, as on macOS, unless its plist sets one
+	(void)setenv("XPC_SERVICE_NAME", j->label, 1);
 	job_setup_attributes(j);
 
 	bool use_xpcproxy = false;
@@ -4798,9 +4847,7 @@ job_start_child(job_t j)
 		file2exec = j->prog ? j->prog : argv[0];
 	}
 
-	pd_core_phase("job_start_child(%s): exec %s", j->label, file2exec);
 	errno = psf(NULL, file2exec, NULL, &spattr, (char *const *)argv, environ);
-	pd_core_phase("job_start_child(%s): exec failed errno=%d", j->label, errno);
 	
 #if HAVE_SANDBOX && !TARGET_OS_EMBEDDED
 out_bad:
@@ -4808,65 +4855,6 @@ out_bad:
 	_exit(errno);
 }
 
-/* Boot-arg gate for the verbose PD-CORE tracing. It is OFF by default because
- * these traces are BLOCKING writes to the slow serial /dev/console from PID 1;
- * emitting them on every job-start phase creates console back-pressure that can
- * intermittently wedge boot in the window where freshly-exec'd children are
- * demand-paging their images (same class as the pd-realhw-hang-post-ext4
- * console back-pressure hang). Add "pdtrace" to boot-args to turn it back on. */
-static int
-pd_core_trace_enabled(void)
-{
-	static int state = -1;
-	if (state == -1) {
-		char args[2048];
-		size_t len = sizeof(args) - 1;
-		state = 0;
-		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
-			args[len < sizeof(args) ? len : sizeof(args) - 1] = '\0';
-			if (strstr(args, "pdtrace") != NULL) {
-				state = 1;
-			}
-		}
-	}
-	return state;
-}
-
-void
-pd_core_phase(const char *fmt, ...)
-{
-	if (!pd_core_trace_enabled()) {
-		return;
-	}
-
-	static int console_fd = -2; /* -2 = not tried yet, -1 = failed */
-	if (console_fd == -2) {
-		console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
-		if (console_fd >= 0) {
-			(void)fcntl(console_fd, F_SETFD, FD_CLOEXEC);
-		}
-	}
-	int out_fd = (console_fd >= 0) ? console_fd : 2;
-
-	char buf[512];
-	int off = snprintf(buf, sizeof(buf), "PD-CORE: ");
-	if (off < 0) {
-		return;
-	}
-	va_list ap;
-	va_start(ap, fmt);
-	int n = vsnprintf(buf + off, sizeof(buf) - off - 1, fmt, ap);
-	va_end(ap);
-	if (n < 0) {
-		return;
-	}
-	off += n;
-	if (off > (int)sizeof(buf) - 1) {
-		off = (int)sizeof(buf) - 1;
-	}
-	buf[off++] = '\n';
-	write(out_fd, buf, (size_t)off);
-}
 
 void
 jobmgr_export_env_from_other_jobs(jobmgr_t jm, launch_data_t dict)
@@ -5928,6 +5916,7 @@ calendarinterval_callback(void)
 		LIST_REMOVE(ci, global_sle);
 		calendarinterval_setalarm(j, ci);
 
+		j->start_reason = "calendar interval";
 		j->start_pending = true;
 		job_dispatch(j, false);
 	}
@@ -6027,6 +6016,7 @@ socketgroup_watch(job_t j, struct socketgroup *sg)
 void
 socketgroup_callback(job_t j)
 {
+	j->start_reason = "ipc (socket)";
 	job_dispatch(j, true);
 }
 
@@ -6938,7 +6928,6 @@ job_uncork_fork(job_t j)
 	pid_t c = j->p;
 
 	job_log(j, LOG_DEBUG, "Uncorking the fork().");
-	pd_core_phase("job_uncork_fork(%s): writing to fd %d", j->label, j->fork_fd);
 	/* this unblocks the child and avoids a race
 	 * between the above fork() and the kevent_mod() */
 	(void)job_assumes(j, write(j->fork_fd, &c, sizeof(c)) == sizeof(c));
@@ -7031,10 +7020,7 @@ jobmgr_new(jobmgr_t jm, mach_port_t requestorport, mach_port_t transfer_port, bo
 	}
 
 	if (name && !skip_init) {
-		pd_core_phase("jobmgr_new(%s): before init_session", name);
 		bootstrapper = jobmgr_init_session(jmr, name, sflag);
-		pd_core_phase("jobmgr_new(%s): after init_session bootstrapper=%s",
-				name, bootstrapper ? bootstrapper->label : "(null)");
 	}
 
 	if (!bootstrapper || !bootstrapper->weird_bootstrap) {
@@ -7049,11 +7035,7 @@ jobmgr_new(jobmgr_t jm, mach_port_t requestorport, mach_port_t transfer_port, bo
 		bootstrapper->asport = asport;
 
 		jobmgr_log(jmr, LOG_DEBUG, "Bootstrapping new job manager with audit session %u", asport);
-		pd_core_phase("jobmgr_new(%s): before dispatch %s", jmr->name, bootstrapper->label);
 		(void)jobmgr_assumes(jmr, job_dispatch(bootstrapper, true) != NULL);
-		pd_core_phase("jobmgr_new(%s): after dispatch %s pid=%d active=%s",
-				jmr->name, bootstrapper->label, bootstrapper->p,
-				job_active(bootstrapper) ? job_active(bootstrapper) : "(inactive)");
 	} else {
 		jmr->req_asport = asport;
 	}
@@ -8633,10 +8615,8 @@ kern_return_t
 job_mig_post_fork_ping(job_t j, task_t child_task, mach_port_t *asport)
 {
 	if (!j) {
-		pd_core_phase("job_mig_post_fork_ping missing job child_task=0x%x", child_task);
 		return BOOTSTRAP_NO_MEMORY;
 	}
-	pd_core_phase("job_mig_post_fork_ping job=%s pid=%d child_task=0x%x", j->label, j->p, child_task);
 
 	job_log(j, LOG_DEBUG, "Post fork ping.");
 
@@ -8981,7 +8961,6 @@ kern_return_t
 job_mig_lookup_per_user_context(job_t j, uid_t which_user, mach_port_t *up_cont)
 {
 	struct ldcred *ldc = runtime_get_caller_creds();
-	job_t jpu;
 
 	if (!j) {
 		return BOOTSTRAP_NO_MEMORY;
@@ -9016,9 +8995,12 @@ job_mig_lookup_per_user_context(job_t j, uid_t which_user, mach_port_t *up_cont)
 
 	*up_cont = MACH_PORT_NULL;
 
-	jpu = jobmgr_lookup_per_user_context_internal(j, which_user, up_cont);
+	if (!jobmgr_lookup_per_user_context_internal(j, which_user, up_cont) ||
+	    !MACH_PORT_VALID(*up_cont)) {
+		return BOOTSTRAP_UNKNOWN_SERVICE;
+	}
 
-	return 0;
+	return BOOTSTRAP_SUCCESS;
 }
 
 kern_return_t
@@ -9091,12 +9073,6 @@ job_mig_check_in2(job_t j, name_t servicename, mach_port_t *serviceportp, uuid_t
 				goto owner_checkin;
 			}
 
-			if (strcmp(servicename, "com.apple.logd") == 0) {
-				launchd_syslog(LOG_NOTICE | LOG_CONSOLE,
-						"PureDarwin launchd: check_in(%s) denied caller_job=%s owner_job=%s pid=%d",
-						servicename, j ? j->label : "(null)", jo ? jo->label : "(null)", ldc ? ldc->pid : -1);
-			}
-
 			if (last_warned_pid != ldc->pid) {
 				job_log(jo, LOG_WARNING, "The following job tried to hijack the service \"%s\" from this job: %s", servicename, j->label);
 				last_warned_pid = ldc->pid;
@@ -9106,11 +9082,6 @@ job_mig_check_in2(job_t j, name_t servicename, mach_port_t *serviceportp, uuid_t
 		}
 owner_checkin:
 		if (unlikely(machservice_active(ms))) {
-			if (strcmp(servicename, "com.apple.logd") == 0) {
-				launchd_syslog(LOG_NOTICE | LOG_CONSOLE,
-						"PureDarwin launchd: check_in(%s) active caller_job=%s pid=%d",
-						servicename, j ? j->label : "(null)", ldc ? ldc->pid : -1);
-			}
 			job_log(j, LOG_WARNING, "Check-in of Mach service failed. Already active: %s", servicename);
 			return BOOTSTRAP_SERVICE_ACTIVE;
 		}
@@ -9213,7 +9184,9 @@ job_mig_look_up2(job_t j, mach_port_t srp, name_t servicename, mach_port_t *serv
 
 	// 5641783 for the embedded hack
 #if !TARGET_OS_EMBEDDED
-	if (unlikely(pid1_magic && j->anonymous && j->mgr->parentmgr == NULL && ldc->uid != 0 && ldc->euid != 0)) {
+	/* A rootless PID 1 already serves callers running as its own user. */
+	if (unlikely(pid1_magic && j->anonymous && j->mgr->parentmgr == NULL && ldc->uid != 0 && ldc->euid != 0 &&
+	    (ldc->uid != getuid() || ldc->euid != geteuid()))) {
 		return VPROC_ERR_TRY_PER_USER;
 	}
 #endif
@@ -9223,7 +9196,11 @@ job_mig_look_up2(job_t j, mach_port_t srp, name_t servicename, mach_port_t *serv
 	 * the services within your domain should be accessible to you.
 	 */
 	if (!xpc_req && unlikely(sandbox_check(ldc->pid, "mach-lookup", per_pid_lookup ? SANDBOX_FILTER_LOCAL_NAME : SANDBOX_FILTER_GLOBAL_NAME, servicename) > 0)) {
-		return BOOTSTRAP_NOT_PRIVILEGED;
+		/* A lookup libxpc makes of an XPC service is also granted by xpc-service-name rules */
+		if (per_pid_lookup || !(flags & BOOTSTRAP_XPC_SERVICE) ||
+		    sandbox_check(ldc->pid, "mach-lookup", SANDBOX_FILTER_XPC_SERVICE_NAME, servicename) > 0) {
+			return BOOTSTRAP_NOT_PRIVILEGED;
+		}
 	}
 #endif
 
@@ -9245,6 +9222,12 @@ job_mig_look_up2(job_t j, mach_port_t srp, name_t servicename, mach_port_t *serv
 				ms = jobmgr_lookup_service(j->mgr, servicename, true, 0);
 			}
 		}
+	}
+
+	if (likely(ms) && (ms->alias ? ms->alias : ms)->job->pd_role) {
+		// a root service started for one client is reached only through the send right that client got
+		job_log(j, LOG_NOTICE, "Refused a lookup of root service %s by PID %d", servicename, ldc->pid);
+		ms = NULL;
 	}
 
 	if (likely(ms)) {
@@ -11534,6 +11517,281 @@ xpc_process_service_kill(job_t j, xpc_object_t request, xpc_object_t *reply)
 #endif
 }
 
+// the forked child of a root role service refused to exec, it says why on the way out
+static void
+pd_role_child_fail(const char *why)
+{
+	launchd_syslog(LOG_ERR | LOG_CONSOLE, "Not starting a root XPC service: %s", why);
+}
+
+/*
+ * XPC_PROCESS_PD_ROLE_ROOT: a client asks launchd (PID 1, root) to start the bundled XPC service at "path" as
+ * root, because its Info.plist says XPCService _RoleAccount = root. Who asks comes from the audit token the
+ * kernel put in the message trailer and nothing else. The checks are pd_role_verify's (pd_role_root.c), the
+ * child repeats the path walk and pins the executable. The reply carries a send right to the service's port,
+ * which is the only way to reach it: lookups of the name are refused (job_mig_look_up2). The service goes
+ * away with its client, as other bundled services do. The service must still check that every privileged
+ * request carries an administrator's authorization (Security, pdauthd): this only vouches for the code.
+ */
+#define PD_ROLE_MAX_PER_UID 8
+#define PD_ROLE_MAX 64
+
+/*
+ * A root role job goes away with its client. Clients are watched with EVFILT_PROC NOTE_EXIT on a kqueue of their
+ * own, not launchd's main one: a knote is keyed by (pid, filter), so on the main kqueue a watch would replace the
+ * watch launchd keeps on a client that is itself one of its jobs. There is one watch per client pid, holding the
+ * labels of every root job that client asked for, and the pid version it had, so a reused pid is told apart.
+ * A label is looked up when the client exits, so a job removed some other way leaves nothing dangling.
+ */
+struct pd_role_client {
+	pid_t pid;
+	int pidversion;
+	int nlabels;
+	char labels[PD_ROLE_MAX_PER_UID][NAME_MAX + 64];
+};
+
+static struct pd_role_client pd_role_clients[PD_ROLE_MAX];
+static int pd_role_kq = -1;
+static void pd_role_kq_ready(void *obj, struct kevent *kev);
+static struct {
+	kq_callback kqcb;	// MUST be first, launchd's kqueue dispatch calls through it
+} pd_role_kq_cb = { pd_role_kq_ready };
+
+static void
+pd_role_client_gone(pid_t pid)
+{
+	for (int i = 0; i < PD_ROLE_MAX; i++) {
+		struct pd_role_client *c = &pd_role_clients[i];
+		if (c->pid != pid || c->pid == 0) {
+			continue;
+		}
+		for (int k = 0; k < c->nlabels; k++) {
+			job_t j = job_find(root_jobmgr, c->labels[k]);
+			if (j != NULL && j->pd_role != NULL) {
+				launchd_syslog(LOG_NOTICE | LOG_CONSOLE, "Root XPC service %s: its client exited, removing it", c->labels[k]);
+				job_remove(j);
+			}
+		}
+		memset(c, 0, sizeof(*c));
+	}
+}
+
+static void
+pd_role_kq_ready(void *obj, struct kevent *kev)
+{
+	struct kevent evs[16];
+	struct timespec zero = { 0, 0 };
+	int n;
+
+	(void)obj;
+	(void)kev;
+	while ((n = kevent(pd_role_kq, NULL, 0, evs, 16, &zero)) > 0) {
+		for (int i = 0; i < n; i++) {
+			if (evs[i].filter == EVFILT_PROC && (evs[i].fflags & NOTE_EXIT)) {
+				pd_role_client_gone((pid_t)evs[i].ident);
+			}
+		}
+	}
+}
+
+// the watch for this client, armed when it is new; NULL when there is no room or the process is gone
+static struct pd_role_client *
+pd_role_watch_client(pid_t pid, int pidversion)
+{
+	struct pd_role_client *c = NULL, *free_slot = NULL;
+
+	if (pd_role_kq < 0) {
+		pd_role_kq = kqueue();
+		if (pd_role_kq < 0) {
+			return NULL;
+		}
+		(void)fcntl(pd_role_kq, F_SETFD, FD_CLOEXEC);
+		if (kevent_mod((uintptr_t)pd_role_kq, EVFILT_READ, EV_ADD, 0, 0, &pd_role_kq_cb) == -1) {
+			(void)close(pd_role_kq);
+			pd_role_kq = -1;
+			return NULL;
+		}
+	}
+	for (int i = 0; i < PD_ROLE_MAX; i++) {
+		if (pd_role_clients[i].pid == pid) {
+			c = &pd_role_clients[i];
+		} else if (pd_role_clients[i].pid == 0 && free_slot == NULL) {
+			free_slot = &pd_role_clients[i];
+		}
+	}
+	if (c != NULL && c->pidversion != pidversion) {
+		// the old holder of this pid exited and its exit is still queued: settle it now
+		pd_role_client_gone(pid);
+		free_slot = c;
+		c = NULL;
+	}
+	if (c != NULL) {
+		return c;
+	}
+	if (free_slot == NULL) {
+		return NULL;
+	}
+	struct kevent ev;
+	EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+	if (kevent(pd_role_kq, &ev, 1, NULL, 0, NULL) == -1) {
+		return NULL;
+	}
+	memset(free_slot, 0, sizeof(*free_slot));
+	free_slot->pid = pid;
+	free_slot->pidversion = pidversion;
+	return free_slot;
+}
+
+// the pid's current pid version from its audit token, -1 when the process is gone
+static int
+pd_role_pidversion(pid_t pid)
+{
+	mach_port_t task = MACH_PORT_NULL;
+	audit_token_t token;
+	mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+	int version = -1;
+
+	if (task_name_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS) {
+		return -1;
+	}
+	if (task_info(task, TASK_AUDIT_TOKEN, (task_info_t)&token, &count) == KERN_SUCCESS && (pid_t)token.val[5] == pid) {
+		version = (int)token.val[7];
+	}
+	mach_port_deallocate(mach_task_self(), task);
+	return version;
+}
+
+// FNV-1a of the executable path, so two apps with the same .xpc name get different jobs
+static uint64_t
+pd_role_hash(const char *s)
+{
+	uint64_t h = 1469598103934665603ULL;
+	for (; *s; s++) {
+		h = (h ^ (uint8_t)*s) * 1099511628211ULL;
+	}
+	return h;
+}
+
+/*
+ * XPC_PROCESS_PD_ROLE_ROOT: a client asks launchd (the system launchd, root) to start the bundled XPC service at
+ * "path" as root, because its Info.plist says XPCService _RoleAccount = root. Who asks comes from the audit token
+ * the kernel put in the message trailer and nothing else. The checks are pd_role_verify's (pd_role_root.c), the
+ * child repeats the path walk and pins the executable. The reply carries a send right to the service's port,
+ * which is the only way to reach it: lookups of the name are refused (job_mig_look_up2). The job goes away when
+ * its client exits (EVFILT_PROC on the client's pid, pid version checked), and a uid may hold at most
+ * PD_ROLE_MAX_PER_UID of them, the system PD_ROLE_MAX. The service must still check that every privileged
+ * request carries an administrator's authorization (Security, pdauthd): this only vouches for the code.
+ */
+static int
+pd_role_spawn(xpc_object_t request, xpc_object_t *reply)
+{
+	audit_token_t token;
+	struct pd_role_target target;
+	char why[PATH_MAX + 128] = "", service[NAME_MAX + 1], label[NAME_MAX + 64], tail[96];
+
+	// only the system launchd, running as root, starts anything as root: PID 1, or a root launchd that has no
+	// launchd above it (pdlinux runs the system launchd under another pid). Per-user launchds have a parent.
+	if ((!pid1_magic && inherited_bootstrap_port != MACH_PORT_NULL) || geteuid() != 0) {
+		return ENOTSUP;
+	}
+	memset(&token, 0, sizeof(token));
+	xpc_dictionary_get_audit_token(request, &token);
+	pid_t pid = (pid_t)token.val[5];
+	uid_t uid = (uid_t)token.val[1];
+	int pidversion = (int)token.val[7];
+	const char *path = xpc_dictionary_get_string(request, XPC_PROCESS_ROUTINE_KEY_PATH);
+	if (pid <= 0 || path == NULL) {
+		return EINVAL;
+	}
+	if (!pd_role_verify(path, &target, why, sizeof(why))) {
+		launchd_syslog(LOG_NOTICE | LOG_CONSOLE, "Refused to start %s as root for PID %d (uid %u): %s", path, pid, uid, why);
+		return EPERM;
+	}
+	// the service is named by its bundle folder, <name>.xpc. The label is also the Mach service name, which has
+	// to fit a name_t (128 bytes with its NUL), so the name is cut to make room for the unique tail
+	const char *base = strrchr(path, '/') + 1;
+	snprintf(service, sizeof(service), "%.*s", (int)(strlen(base) - 4), base);
+	snprintf(tail, sizeof(tail), ".root.%d.%d.%016llx", pid, pidversion, (unsigned long long)pd_role_hash(target.exe));
+	int room = (int)sizeof(name_t) - 1 - (int)strlen(tail);
+	snprintf(label, sizeof(label), "%.*s%s", room, service, tail);
+
+	job_t j = job_find(root_jobmgr, label);
+	if (j == NULL || j->pd_role == NULL || strcmp(j->pd_role->exe, target.exe) != 0) {
+		if (j != NULL) {
+			return EEXIST;
+		}
+		int total = 0, mine = 0;
+		job_t ji;
+		LIST_FOREACH(ji, &root_jobmgr->jobs, sle) {
+			if (ji->pd_role != NULL) {
+				total++;
+				mine += ji->pd_role_uid == uid;
+			}
+		}
+		if (mine >= PD_ROLE_MAX_PER_UID || total >= PD_ROLE_MAX) {
+			launchd_syslog(LOG_NOTICE | LOG_CONSOLE, "Refused to start %s as root for PID %d (uid %u): %d of the uid's, %d in all already",
+			    path, pid, uid, mine, total);
+			return EAGAIN;
+		}
+		launch_data_t job = launch_data_alloc(LAUNCH_DATA_DICTIONARY);
+		launch_data_dict_insert(job, launch_data_new_string(label), LAUNCH_JOBKEY_LABEL);
+		launch_data_t args = launch_data_alloc(LAUNCH_DATA_ARRAY);
+		launch_data_array_set_index(args, launch_data_new_string(target.exe), 0);
+		launch_data_dict_insert(job, args, LAUNCH_JOBKEY_PROGRAMARGUMENTS);
+		launch_data_t ms = launch_data_alloc(LAUNCH_DATA_DICTIONARY);
+		launch_data_dict_insert(ms, launch_data_new_bool(true), label);
+		launch_data_dict_insert(job, ms, LAUNCH_JOBKEY_MACHSERVICES);
+		j = jobmgr_import2(root_jobmgr, job);
+		launch_data_free(job);
+		if (j == NULL) {
+			return errno ? errno : EINVAL;
+		}
+		j->pd_role = malloc(sizeof(target));
+		j->pd_role_service = strdup(service);
+		j->pd_role_uid = uid;
+		if (j->pd_role == NULL || j->pd_role_service == NULL) {
+			job_remove(j);
+			return ENOMEM;
+		}
+		memcpy(j->pd_role, &target, sizeof(target));
+		// watch the client first, then make sure it is still the process that asked: a pid that exited and was
+		// reused in between has another pid version
+		struct pd_role_client *c = pd_role_watch_client(pid, pidversion);
+		if (c == NULL || c->nlabels >= PD_ROLE_MAX_PER_UID) {
+			job_remove(j);
+			return c == NULL ? ESRCH : EAGAIN;
+		}
+		strlcpy(c->labels[c->nlabels++], label, sizeof(c->labels[0]));
+		if (pd_role_pidversion(pid) != pidversion) {
+			// the pid was reused before the watch was armed: the asker is gone, so is its job
+			pd_role_client_gone(pid);
+			return ESRCH;
+		}
+		launchd_syslog(LOG_NOTICE | LOG_CONSOLE, "Root XPC service %s for PID %d (uid %u): %s", label, pid, uid, target.exe);
+		job_dispatch_curious_jobs(j);
+		j = job_dispatch(j, false);
+		if (j == NULL) {
+			return EINVAL;
+		}
+	}
+
+	struct machservice *msi;
+	SLIST_FOREACH(msi, &j->machservices, sle) {
+		if (strcmp(msi->name, label) == 0) {
+			xpc_object_t reply2 = xpc_dictionary_create_reply(request);
+			if (reply2 == NULL) {
+				return ENOMEM;
+			}
+			xpc_dictionary_set_mach_send(reply2, XPC_PROCESS_ROUTINE_KEY_HANDLE, machservice_port(msi));
+			xpc_dictionary_set_string(reply2, XPC_PROCESS_ROUTINE_KEY_NAME, label);
+			xpc_dictionary_set_int64(reply2, XPC_PROCESS_ROUTINE_KEY_ERROR, 0);
+			*reply = reply2;
+			return 0;
+		}
+	}
+	return ESRCH;
+}
+
 bool
 xpc_process_demux(mach_port_t p, xpc_object_t request, xpc_object_t *reply)
 {
@@ -11568,6 +11826,9 @@ xpc_process_demux(mach_port_t p, xpc_object_t request, xpc_object_t *reply)
 		break;
 	case XPC_PROCESS_SERVICE_KILL:
 		error = xpc_process_service_kill(j, request, reply);
+		break;
+	case XPC_PROCESS_PD_ROLE_ROOT:
+		error = pd_role_spawn(request, reply);
 		break;
 	default:
 		job_log(j, LOG_ERR, "Bogus process opcode.");

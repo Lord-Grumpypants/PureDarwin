@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 { stdenv
 , lib
 , cmake
@@ -29,14 +30,34 @@ let
     # the classes the macOS SDK places in CoreFoundation too, apps bind them there
     "NSTimer" "NSTimeZone" "NSCalendar" "NSDateComponents" "NSEnumerator" "NSException"
     "NSInvocation" "NSMethodSignature" "NSPort" "NSMachPort" "NSStream" "NSInputStream" "NSOutputStream"
-    "NSConstantArray" "NSConstantDictionary"
+    "NSConstantArray" "NSConstantDictionary" "NSCache"
   ];
   nsReexportSymbols = [
-    "___NSArray0__" "___NSDictionary0__" "_NSDefaultRunLoopMode" "_NSRunLoopCommonModes"
+    "___NSArray0__" "___NSDictionary0__" "___NSArray0__struct" "___NSDictionary0__struct"
+    # the locale keys and calendar names, which macOS programs bind from CoreFoundation
+    "_NSLocaleIdentifier" "_NSLocaleLanguageCode" "_NSLocaleCountryCode" "_NSLocaleScriptCode" "_NSLocaleVariantCode"
+    "_NSLocaleExemplarCharacterSet" "_NSLocaleCalendar" "_NSLocaleCollationIdentifier" "_NSLocaleUsesMetricSystem"
+    "_NSLocaleMeasurementSystem" "_NSLocaleDecimalSeparator" "_NSLocaleGroupingSeparator" "_NSLocaleCurrencySymbol"
+    "_NSLocaleCurrencyCode" "_NSLocaleCollatorIdentifier" "_NSLocaleQuotationBeginDelimiterKey"
+    "_NSLocaleQuotationEndDelimiterKey" "_NSLocaleAlternateQuotationBeginDelimiterKey"
+    "_NSLocaleAlternateQuotationEndDelimiterKey" "_NSCalendarIdentifierGregorian" "_NSCalendarIdentifierBuddhist"
+    "_NSCalendarIdentifierChinese" "_NSCalendarIdentifierCoptic" "_NSCalendarIdentifierEthiopicAmeteMihret"
+    "_NSCalendarIdentifierEthiopicAmeteAlem" "_NSCalendarIdentifierHebrew" "_NSCalendarIdentifierISO8601"
+    "_NSCalendarIdentifierIndian" "_NSCalendarIdentifierIslamic" "_NSCalendarIdentifierIslamicCivil"
+    "_NSCalendarIdentifierJapanese" "_NSCalendarIdentifierPersian" "_NSCalendarIdentifierRepublicOfChina"
+    # URL keys, exception names and file security, which macOS has in CoreFoundation
+    "_CFFileSecurityGetMode" "_CFFileSecuritySetMode" "_NSGenericException" "_NSMallocException"
+    "_NSURLAttributeModificationDateKey" "_NSURLContentAccessDateKey" "_NSURLContentModificationDateKey"
+    "_NSURLContentTypeKey" "_NSURLEffectiveIconKey" "_NSURLFileSizeKey" "_NSURLIsExcludedFromBackupKey"
+    "_NSURLIsExecutableKey" "_NSURLIsHiddenKey" "_NSURLIsPackageKey" "_NSURLIsRegularFileKey" "_NSURLLocalizedNameKey"
+    "_NSURLNameKey" "_NSURLParentDirectoryURLKey" "_NSURLTypeIdentifierKey"
+    "_NSCalendarIdentifierIslamicTabular" "_NSCalendarIdentifierIslamicUmmAlQura"
+    "_NSDefaultRunLoopMode" "_NSRunLoopCommonModes"
     "_NSInternalInconsistencyException" "_NSInvalidArgumentException" "_NSRangeException"
     "_NSSystemTimeZoneDidChangeNotification" "___CFConstantStringClassReference"
   ];
-  tbdArch = if lib.hasPrefix "arm64" targetTriple then "arm64" else "x86_64";
+  tbdArch = if lib.hasPrefix "arm64" targetTriple then "arm64"
+    else if lib.hasPrefix "riscv64" targetTriple then "riscv64" else "x86_64";
   reexportList = lib.concatStringsSep "\n" (nsReexportSymbols
     ++ map (c: "_OBJC_CLASS_$_" + c) nsReexportClasses
     ++ map (c: "_OBJC_METACLASS_$_" + c) nsReexportClasses
@@ -68,6 +89,9 @@ stdenv.mkDerivation {
     # the locale keys are __attribute__((alias)) on linux and windows, mach-o takes them as linker aliases
     sed -n 's/^CF_EXPORT CFStringRef const \([A-Za-z0-9_]*\) __attribute__((alias ("\([A-Za-z0-9_]*\)")));/_\2 _\1/p' \
       Locale.subproj/CFLocaleKeys.c > cf-aliases.txt
+    for key in VolumeAvailableCapacity VolumeSupportsCaseSensitiveNames; do
+      printf '_kCFURL%sKey _NSURL%sKey\n' "$key" "$key" >> cf-aliases.txt
+    done
     {
       echo '--- !tapi-tbd'
       echo 'tbd-version: 4'

@@ -12,14 +12,20 @@
 #import "AccountSheet.h"
 #import "SoundPane.h"
 #include "pdaccounts_client.h"
+#include <errno.h>
 #include <pwd.h>
 #include <errno.h>
+#include <pwd.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <string.h>
 
 extern char **environ;
+
 #include <Carbon/Carbon.h>
+#include <CoreGraphics/CGDirectDisplay_puredarwin.h>
+
 
 // sizes from the demo's settings window
 #define TB_H 38
@@ -468,10 +474,33 @@ static NSArray *renderChoices;
         [[PDWiFi shared] scan];
 }
 
+// a change from another process arrives without an event, so the pane draws now, and a join in
+// progress keeps redrawing so its spinner turns
+static NSTimer *wifiSpin;
+// where the spinner was last drawn: only that is redrawn while it turns, the whole pane flickered
+static NSRect wifiSpinRect;
+
+- (void)wifiSpinTick:(NSTimer *)t
+{
+    if ([_pane isEqualToString:@"network"] && !NSIsEmptyRect(wifiSpinRect))
+        [self displayRect:NSInsetRect(wifiSpinRect, -2, -2)];
+}
+
 - (void)wifiChanged:(NSNotification *)note
 {
+    BOOL busy = [PDWiFi shared].busy != nil;
+
+    if (busy && wifiSpin == nil)
+        wifiSpin = [[NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(wifiSpinTick:)
+                                                  userInfo:nil repeats:YES] retain];
+    else if (!busy && wifiSpin != nil) {
+        [wifiSpin invalidate];
+        [wifiSpin release];
+        wifiSpin = nil;
+        wifiSpinRect = NSZeroRect;
+    }
     if ([_pane isEqualToString:@"network"])
-        [self setNeedsDisplay:YES];
+        [self display];
 }
 
 // a change from another process arrives without an event, so the pane draws now
@@ -1352,6 +1381,12 @@ static NSString *shortName(NSString *real)
     }];
 }
 
+// a block literal starts on the stack: an array keeps only a retain, so it is copied to the heap first
+static id heap(id block)
+{
+    return [[block copy] autorelease];
+}
+
 - (CGFloat)drawUsersAt:(CGFloat)y
 {
     NSDictionary *me = [self me];
@@ -1378,8 +1413,8 @@ static NSString *shortName(NSString *real)
     if (me != nil) {
         y = [self title:NSLocalizedString(@"Current User", @"") at:y];
         y = [self card:@[ [self userRow:me actions:@[
-            @[ NSLocalizedString(@"Picture…", @""), @NO, ^{ [self changePicture:me]; } ],
-            @[ NSLocalizedString(@"Change Password…", @""), @YES, ^{ [self changePassword:me]; } ],
+            @[ NSLocalizedString(@"Picture…", @""), @NO, heap(^{ [self changePicture:me]; }) ],
+            @[ NSLocalizedString(@"Change Password…", @""), @YES, heap(^{ [self changePassword:me]; }) ],
         ]] ] at:y];
     }
     for (NSDictionary *a in _accounts) {
@@ -1389,10 +1424,10 @@ static NSString *shortName(NSString *real)
             continue;
         if (open) {
             acts = @[
-                @[ [a[@"admin"] boolValue] ? NSLocalizedString(@"Make Standard", @"") : NSLocalizedString(@"Make Admin", @""), @NO, ^{ [self setAdmin:a on:![a[@"admin"] boolValue]]; } ],
-                @[ NSLocalizedString(@"Picture…", @""), @NO, ^{ [self changePicture:a]; } ],
-                @[ NSLocalizedString(@"Reset Password…", @""), @NO, ^{ [self changePassword:a]; } ],
-                @[ NSLocalizedString(@"Delete…", @""), @YES, ^{ [self deleteUser:a]; } ],
+                @[ [a[@"admin"] boolValue] ? NSLocalizedString(@"Make Standard", @"") : NSLocalizedString(@"Make Admin", @""), @NO, heap(^{ [self setAdmin:a on:![a[@"admin"] boolValue]]; }) ],
+                @[ NSLocalizedString(@"Picture…", @""), @NO, heap(^{ [self changePicture:a]; }) ],
+                @[ NSLocalizedString(@"Reset Password…", @""), @NO, heap(^{ [self changePassword:a]; }) ],
+                @[ NSLocalizedString(@"Delete…", @""), @YES, heap(^{ [self deleteUser:a]; }) ],
             ];
         }
         [others addObject:[self userRow:a actions:acts]];
@@ -1573,6 +1608,17 @@ static NSString *shortName(NSString *real)
     return [self drawRenderDeviceAt:y];
 }
 
+- (NSString *)renderSaveMessage:(int)err
+{
+    switch (err) {
+        case 0: return NSLocalizedString(@"Saved. It applies when the session restarts.", @"");
+        case ECANCELED: return NSLocalizedString(@"Not changed: the password dialog was cancelled.", @"");
+        case EAUTH: return NSLocalizedString(@"Not changed: an administrator's name and password are needed.", @"");
+        case ENXIO: return NSLocalizedString(@"Not changed: the settings helper could not be started.", @"");
+    }
+    return [NSString stringWithFormat:NSLocalizedString(@"Could not save the setting (%s).", @""), strerror(err)];
+}
+
 // which GPU the compositor renders with, written for argon-session to read at the next start
 - (CGFloat)drawRenderDeviceAt:(CGFloat)y
 {
@@ -1594,9 +1640,27 @@ static NSString *shortName(NSString *real)
     return [self card:@[
         [self popupRow:NSLocalizedString(@"Render with", @"") items:names selected:selected pick:^(NSUInteger i) {
             NSString *value = i < [renderChoices count] ? renderChoices[i][0] : current;
+            int err = PDSetRenderChoice(value);
 
-            [self setMessage:PDSetRenderChoice(value) ? NSLocalizedString(@"Saved. It applies when the session restarts.", @"")
-                                                      : NSLocalizedString(@"Could not write /Library/Preferences.", @"")];
+            if (err == EACCES) {
+                // a system-wide setting: the helper writes it once an administrator agreed in the password dialog
+                [self setMessage:NSLocalizedString(@"Waiting for an administrator's password...", @"")];
+                [self setNeedsDisplay:YES];
+                [self retain];
+                [value retain];
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                    int e = PDSetRenderChoiceAsAdmin(value);
+
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self setMessage:[self renderSaveMessage:e]];
+                        [self setNeedsDisplay:YES];
+                        [value release];
+                        [self release];
+                    });
+                });
+                return;
+            }
+            [self setMessage:[self renderSaveMessage:err]];
             [self setNeedsDisplay:YES];
         }],
         [self buttonRow:NSLocalizedString(@"Restart Session", @"")
@@ -1604,6 +1668,33 @@ static NSString *shortName(NSString *real)
                  action:^{
             if (!PDRestartSession())
                 [self setMessage:NSLocalizedString(@"The compositor is not running.", @"")];
+            [self setNeedsDisplay:YES];
+        }],
+    ] at:y];
+}
+
+// text smoothing: PDFontSmoothingStyle in NSGlobalDomain is grayscale, rgb or bgr; unset, AppleFontSmoothing 0 means
+// grayscale and otherwise the display's own subpixel order picks it. Onyx2D reads it when an app starts.
+- (CGFloat)drawFontSmoothingAt:(CGFloat)y
+{
+    NSArray *values = @[ @"grayscale", @"rgb", @"bgr" ];
+    NSArray *names = @[ NSLocalizedString(@"Grayscale antialiasing", @""), NSLocalizedString(@"RGB subpixel antialiasing", @""),
+                        NSLocalizedString(@"BGR subpixel antialiasing", @"") ];
+    id style = PDGlobalPref(@"PDFontSmoothingStyle"), legacy = PDGlobalPref(@"AppleFontSmoothing");
+    NSUInteger selected = 0;
+
+    if ([style isKindOfClass:[NSString class]] && [values indexOfObject:[style lowercaseString]] != NSNotFound)
+        selected = [values indexOfObject:[style lowercaseString]];
+    else if (!([legacy respondsToSelector:@selector(intValue)] && [legacy intValue] == 0))
+        selected = (NSUInteger)CGDirectDisplayGetSubpixelLayout();
+    if (selected >= [values count])
+        selected = 0;
+
+    y = [self title:NSLocalizedString(@"Text", @"") at:y];
+    return [self card:@[
+        [self popupRow:NSLocalizedString(@"Font smoothing", @"") items:names selected:selected pick:^(NSUInteger i) {
+            PDSetGlobalPref(@"PDFontSmoothingStyle", values[i]);
+            [self setMessage:NSLocalizedString(@"Applies to apps opened from now on.", @"")];
             [self setNeedsDisplay:YES];
         }],
     ] at:y];
@@ -1673,10 +1764,11 @@ static NSString *shortName(NSString *real)
     };
 
     if (count == 0) {
-        return [self card:@[
+        y = [self card:@[
             [self valueRow:NSLocalizedString(@"Display", @"") value:PDGraphics()],
             [self valueRow:NSLocalizedString(@"Resolution", @"") value:[NSString stringWithFormat:NSLocalizedString(@"%zu × %zu", @""), currentW, currentH]],
         ] at:y];
+        return [self drawFontSmoothingAt:y];
     }
     // five sizes from Larger Text to More Space, each a little desktop drawn at that mode's scale
     NSMutableArray *previews = [NSMutableArray array];
@@ -1747,7 +1839,7 @@ static NSString *shortName(NSString *real)
         }],
     ] at:y];
 
-    return [self card:@[
+    y = [self card:@[
         [self valueRow:NSLocalizedString(@"Display", @"") value:PDGraphics()],
         [self popupRow:NSLocalizedString(@"Resolution", @"") items:sizeNames selected:sizeIndex pick:^(NSUInteger i) {
             apply(find([sizes[i] sizeValue], currentHz));
@@ -1756,6 +1848,7 @@ static NSString *shortName(NSString *real)
             apply(find(NSMakeSize(currentW, currentH), [rates[i] doubleValue]));
         }],
     ] at:y];
+    return [self drawFontSmoothingAt:y];
 }
 
 // a link or a small button at the right of a row, laid out right to left
@@ -1791,7 +1884,8 @@ static NSString *shortName(NSString *real)
         for (NSArray *act in [actions reverseObjectEnumerator])
             right = [self wifiControl:act[0] button:[act[1] boolValue] right:right mid:NSMidY(r) action:act[2]];
         if ([w.busy isEqualToString:name]) {
-            PDDrawWiFiSpinner(NSMakeRect(right - 12, NSMidY(r) - 7, 14, 14), accent());
+            wifiSpinRect = NSMakeRect(right - 12, NSMidY(r) - 7, 14, 14);
+            PDDrawWiFiSpinner(wifiSpinRect, accent());
             [self setNeedsDisplay:YES];
         }
         [self drawLabel:name sub:sub in:NSMakeRect(x, NSMinY(r), right - x - 30, NSHeight(r)) code:NO];
@@ -1832,8 +1926,9 @@ static NSString *shortName(NSString *real)
         if (cur) {
             NSString *sub = cur.security ? [NSString stringWithFormat:NSLocalizedString(@"Connected · %@ Personal", @""), cur.security] : NSLocalizedString(@"Connected", @"");
             [rows addObject:[self wifiRow:cur.ssid sub:sub level:[cur bars] on:YES lock:NO actions:@[
-                @[ _wifiDetails ? NSLocalizedString(@"Hide Details", @"") : NSLocalizedString(@"Details…", @""), @NO, ^{ _wifiDetails = !_wifiDetails; [self setNeedsDisplay:YES]; } ],
-                @[ NSLocalizedString(@"Disconnect", @""), @YES, ^{ [w leave]; } ],
+                @[ _wifiDetails ? NSLocalizedString(@"Hide Details", @"") : NSLocalizedString(@"Details…", @""), @NO, heap(^{ _wifiDetails = !_wifiDetails; [self setNeedsDisplay:YES]; }) ],
+                @[ NSLocalizedString(@"Forget", @""), @NO, heap(^{ [w forget:cur.ssid]; }) ],
+                @[ NSLocalizedString(@"Disconnect", @""), @YES, heap(^{ [w leave]; }) ],
             ]]];
             if (_wifiDetails) {
                 NSArray *facts = @[
@@ -1864,11 +1959,11 @@ static NSString *shortName(NSString *real)
                 inRange[n.ssid] = n;
             for (NSString *k in w.known) {
                 PDWiFiNetwork *n = inRange[k];
-                NSMutableArray *acts = [NSMutableArray arrayWithObject:@[ NSLocalizedString(@"Forget", @""), @NO, ^{ [w forget:k]; } ]];
+                NSMutableArray *acts = [NSMutableArray arrayWithObject:@[ NSLocalizedString(@"Forget", @""), @NO, heap(^{ [w forget:k]; }) ]];
                 if (cur && [cur.ssid isEqualToString:k])
                     continue;
                 if (n)
-                    [acts addObject:@[ NSLocalizedString(@"Join", @""), @YES, ^{ [w pick:n accent:tint]; } ]];
+                    [acts addObject:@[ NSLocalizedString(@"Join", @""), @YES, heap(^{ [w pick:n accent:tint]; }) ]];
                 [known addObject:[self wifiRow:k sub:n ? NSLocalizedString(@"In range", @"") : NSLocalizedString(@"Not in range", @"") level:n ? [n bars] : 0 on:NO lock:NO actions:acts]];
             }
             if ([known count]) {
@@ -1879,7 +1974,7 @@ static NSString *shortName(NSString *real)
                 if (n.known || (cur && [cur.ssid isEqualToString:n.ssid]))
                     continue;
                 [other addObject:[self wifiRow:n.ssid sub:nil level:[n bars] on:NO lock:n.security != nil actions:@[
-                    @[ NSLocalizedString(@"Join", @""), @YES, ^{ [w pick:n accent:tint]; } ],
+                    @[ NSLocalizedString(@"Join", @""), @YES, heap(^{ [w pick:n accent:tint]; }) ],
                 ]]];
             }
             if ([other count] == 0)
@@ -1887,6 +1982,12 @@ static NSString *shortName(NSString *real)
             [other addObject:[self row:ROW_MIN draw:^(NSRect r) {
                 [self wifiControl:NSLocalizedString(@"Other Network…", @"") button:NO right:NSMinX(r) + 12 + [NSLocalizedString(@"Other Network…", @"") sizeWithAttributes:attrs(@"Inter-Regular", 12, accent())].width
                               mid:NSMidY(r) action:^{ [w joinOther:tint]; }];
+                // a scan on demand, the list otherwise refreshes when the pane opens and the radio turns on
+                [self wifiControl:w.scanning ? NSLocalizedString(@"Scanning…", @"") : NSLocalizedString(@"Scan Again", @"")
+                           button:NO right:NSMaxX(r) - 12 mid:NSMidY(r) action:^{
+                    if (!w.scanning)
+                        [w scan];
+                }];
             }]];
             y = [self title:NSLocalizedString(@"Other Networks", @"") at:y];
             y = [self card:other at:y];
@@ -2093,6 +2194,10 @@ static NSString *shortName(NSString *real)
         [self valueRow:@"Source" value:@"github.com/PureDarwin"],
         [self buttonRow:NSLocalizedString(@"System Report…", @"") note:nil action:^{
             [[NSWorkspace sharedWorkspace] launchApplication:@"/Applications/Utilities/System Information.app"];
+        }],
+        // the components and their licences, written by the image build into /usr/share/licenses
+        [self buttonRow:NSLocalizedString(@"Licences…", @"") note:nil action:^{
+            [[NSWorkspace sharedWorkspace] openFile:@"/usr/share/licenses/NOTICE" withApplication:@"Text Editor"];
         }],
     ] at:y];
 }

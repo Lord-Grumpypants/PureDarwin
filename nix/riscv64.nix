@@ -1,3 +1,4 @@
+# Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 # riscv64 kernel, kexts, boot kernel collection and userland for qemu virt
 { lib
 , pkgs
@@ -165,17 +166,22 @@ let
     corefoundation = coreFoundationRiscv64Build;
     iokit = iokitRiscv64Build;
   });
-  # the userlandBuild cli targets without the xorg ddx drivers, like userlandArm64Sg2002Build
-  userlandRiscv64Build = userlandBuild.override {
+  # the userlandBuild cli targets without the xorg ddx drivers
+  userlandRiscv64Build = (userlandBuild.override {
     pname = "puredarwin-userland-riscv64";
     puredarwinArch = "riscv64";
     inherit riscv64CrossToolchain;
     prebuiltLibSystem = libSystemRiscv64Build;
     xorgDriverIncludes = null;
-    buildTargets = [ "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "sh" "gpt" ]
+    buildTargets = [ "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "hfs_util" "msdos_util" "apfs_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "sh" "gpt" ]
+      # added to the main userland list since september, the install step expects every one of them
+      ++ [ "ntpd" "ntpq" "sntp" "netstat" "ifconfig" "drmprobe" "lsof" "sandbox-exec" ]
       ++ [ "basename" "chown" "dirname" "echo" "false" "getopt" "hostname" "jot" "kill" "logname" "mktemp" "nice" "nohup" "passwd" "printenv" "pwd" "renice" "seq" "shlock" "sleep" "tee" "test_cmd" "true" "tsort" "uname" "yes" "uuencode" "uudecode" ]
       ++ [ "banner" "cat" "colrm" "comm" "cut" "expand" "fold" "head" "lam" "look" "nl" "paste" "rev" "split" "tail" "tr" "unexpand" "uniq" "wc" ];
-  };
+  }).overrideAttrs (old: {
+    # ldid has no riscv64 cpu type and aborts, that kernel does not check signatures
+    postInstall = builtins.replaceStrings [ "ldid -S" ] [ ": ldid -S" ] (old.postInstall or "");
+  });
 
   # the shell and toolbox the arm64 minimal image carries
   libiconvRiscv64Build = libiconvBuild.override riscv64Userland;
@@ -254,7 +260,7 @@ let
   # boots the minimal image on qemu virt, the disk is a writable copy in the state dir
   runRiscv64Virt = pkgs.writeShellApplication {
     name = "puredarwin-riscv64-virt";
-    runtimeInputs = [ pkgs.qemu pkgs.coreutils ];
+    runtimeInputs = [ pkgs.qemu pkgs.coreutils pkgs.cpio pkgs.findutils ];
     text = ''
       state_dir="''${PUREDARWIN_RISCV64_VM_STATE_DIR:-$PWD/.puredarwin-riscv64-virt}"
       image="''${PUREDARWIN_IMAGE:-$state_dir/puredarwin-riscv64-virt-minimal.img}"
@@ -270,11 +276,30 @@ let
         chmod u+w "$image"
       fi
 
+      # PUREDARWIN_RISCV64_GPU=1 adds a virtio-gpu and a display (PUREDARWIN_VM_DISPLAY, gtk by default),
+      # the serial console stays on this terminal
+      display_args=(-nographic)
+      if [ "''${PUREDARWIN_RISCV64_GPU:-0}" = 1 ]; then
+        display_args=(-device virtio-gpu-pci -serial mon:stdio -display "''${PUREDARWIN_VM_DISPLAY:-gtk}")
+        # the console follows the virtio-gpu framebuffer only with gopconsole=1, so the
+        # stock initrd is copied with that arg added, unless PUREDARWIN_INITRD was given
+        if [ -z "''${PUREDARWIN_INITRD:-}" ]; then
+          gpu_root="$state_dir/initrd-gpu"
+          rm -rf "$gpu_root"
+          mkdir -p "$gpu_root"
+          (cd "$gpu_root" && cpio -id --quiet < "$initrd" && chmod -R u+w EFI \
+            && printf '%s gopconsole=1' "$(cat EFI/BOOT/boot-args.txt)" > EFI/BOOT/boot-args.txt \
+            && find EFI | sort | cpio -o -H newc --quiet > "$state_dir/initrd-gpu.cpio")
+          rm -rf "$gpu_root"
+          initrd="$state_dir/initrd-gpu.cpio"
+        fi
+      fi
+
       exec qemu-system-riscv64 \
         -M virt \
         -smp "''${PUREDARWIN_VM_SMP:-2}" \
         -m "''${PUREDARWIN_VM_MEMORY:-2G}" \
-        -nographic \
+        "''${display_args[@]}" \
         -bios default \
         -kernel "$loader" \
         -initrd "$initrd" \
