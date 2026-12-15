@@ -676,6 +676,7 @@ EOF
     freetype = freetype2Arm64Build;
     pixman = xvfbPixmanArm64Build;
     mesaNox = mesaVirtArm64Build;
+    libdrm = null;
     src = ../src/ThirdParty/neuwld;
   };
   # generic ARM64 Argon desktop for QEMU virt
