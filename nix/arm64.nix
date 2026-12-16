@@ -1039,6 +1039,7 @@ EOF
     freetype = freetype2Arm64Build;
     iokit = iokitArm64Build;
     neuwld = neuwldVirtArm64Build;
+    libdrm = null;
     mesaNox = mesaVirtArm64Build;
     pdsurface = pdsurfaceArm64Build;
     pixman = xvfbPixmanArm64Build;
