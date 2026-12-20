@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - upstream-main
+    paths:
+      - "nix/**"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/build-arm64-virt-full.yml"
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    name: Build image-arm64-virt-full
+    name: Build hydraJobs.release.arm64-virt-full
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -36,34 +41,18 @@ jobs:
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
             fallback = true
 
-      - name: Build ARM64 Virt Full
-        run: nix build -L --print-build-logs -o result .#image-arm64-virt-full
-
-      - name: Compress image
+      - name: Build compressed ARM64 Virt Full release
         run: |
-          set -euo pipefail
+          nix build -L --print-build-logs -o result .#hydraJobs.release.arm64-virt-full
+          echo "Release output:"
+          ls -lah result
+          find -L result -maxdepth 2 -type f -print
 
-          image="$(find result -maxdepth 1 -type f -name '*.img' -print -quit)"
-
-          if [ -z "$image" ]; then
-            echo "::error::No disk image found in build output"
-            exit 1
-          fi
-
-          echo "Found image: $image"
-          du -h "$image"
-
-          zstd -T0 -3 "$image" -o puredarwin-arm64-virt-full.img.zst
-          sha256sum puredarwin-arm64-virt-full.img.zst \
-            > puredarwin-arm64-virt-full.img.zst.sha256
-
-      - name: Upload image
+      - name: Upload release image
         uses: actions/upload-artifact@v4
         with:
           name: puredarwin-arm64-virt-full
-          path: |
-            puredarwin-arm64-virt-full.img.zst
-            puredarwin-arm64-virt-full.img.zst.sha256
+          path: result/puredarwin-*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
