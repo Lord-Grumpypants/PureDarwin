@@ -1,0 +1,50 @@
+name: Build ARM64 Virt Full
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: arm64-virt-full-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build hydraJobs.release.arm64-virt-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out upstream-main
+        uses: actions/checkout@v4
+        with:
+          ref: upstream-main
+          submodules: true
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            extra-substituters = https://hydra.lab004.dev
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
+            fallback = true
+
+      - name: Build compressed ARM64 Virt Full release
+        run: |
+          nix build -L --print-build-logs -o result .#hydraJobs.release.arm64-virt-full
+          echo "Release output:"
+          ls -lah result
+          find -L result -maxdepth 2 -type f -print
+
+      - name: Upload release image
+        uses: actions/upload-artifact@v4
+        with:
+          name: puredarwin-arm64-virt-full
+          path: result/puredarwin-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
