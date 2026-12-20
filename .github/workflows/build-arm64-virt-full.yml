@@ -1,14 +1,6 @@
 name: Build ARM64 Virt Full
 
 on:
-  push:
-    branches:
-      - upstream-main
-    paths:
-      - "nix/**"
-      - "flake.nix"
-      - "flake.lock"
-      - ".github/workflows/build-arm64-virt-full.yml"
   workflow_dispatch:
 
 concurrency:
