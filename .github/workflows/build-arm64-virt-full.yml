@@ -1,0 +1,68 @@
+name: Build ARM64 Virt Full
+
+on:
+  push:
+    branches:
+      - upstream-main
+  workflow_dispatch:
+
+concurrency:
+  group: arm64-virt-full-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build image-arm64-virt-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out upstream-main
+        uses: actions/checkout@v4
+        with:
+          ref: upstream-main
+          submodules: true
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            extra-substituters = https://hydra.lab004.dev
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+=
+
+      - name: Build ARM64 Virt Full
+        run: nix build -L --print-build-logs -o result .#image-arm64-virt-full
+
+      - name: Compress image
+        run: |
+          set -euo pipefail
+
+          image="$(find result -maxdepth 1 -type f -name '*.img' -print -quit)"
+
+          if [ -z "$image" ]; then
+            echo "::error::No disk image found in build output"
+            exit 1
+          fi
+
+          echo "Found image: $image"
+          du -h "$image"
+
+          zstd -T0 -3 "$image" -o puredarwin-arm64-virt-full.img.zst
+          sha256sum puredarwin-arm64-virt-full.img.zst \
+            > puredarwin-arm64-virt-full.img.zst.sha256
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: puredarwin-arm64-virt-full
+          path: |
+            puredarwin-arm64-virt-full.img.zst
+            puredarwin-arm64-virt-full.img.zst.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
