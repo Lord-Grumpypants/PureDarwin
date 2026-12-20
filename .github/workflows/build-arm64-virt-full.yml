@@ -33,7 +33,8 @@ jobs:
             experimental-features = nix-command flakes
             accept-flake-config = true
             extra-substituters = https://hydra.lab004.dev
-            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+=
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
+            fallback = true
 
       - name: Build ARM64 Virt Full
         run: nix build -L --print-build-logs -o result .#image-arm64-virt-full
