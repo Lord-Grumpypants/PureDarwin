@@ -17,6 +17,7 @@ let
     wayland = { image = "image-wayland"; arch = "x86_64"; };
     nvidia-580 = { image = "image-nvidia"; arch = "x86_64"; };
     arm64-virt-minimal = { image = "image-arm64-virt-minimal"; arch = "arm64"; };
+    arm64-virt-full = { image = "image-arm64-virt-full"; arch = "arm64"; };
     # the ThinkPad X13s, the arm64 laptop
     arm64-x13s = { image = "image-arm64-sc8280xp"; arch = "arm64"; };
   };
