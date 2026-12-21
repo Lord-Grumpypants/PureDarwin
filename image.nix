@@ -551,6 +551,12 @@ std.9600|9600-baud:\
 	:nc:ap=/usr/libexec/pd-autologin:
 EOF
     mkdir -p $staging/System/Library/LaunchDaemons $staging/usr/libexec
+    mkdir -p $staging/Library/UpdateCache
+    chmod 700 $staging/Library/UpdateCache
+    ${lib.optionalString (builtins.pathExists ./keys/pd-update-ed25519.pub) ''
+    mkdir -p "$staging/System/Library/PrivateFrameworks/PDUpdate.framework/Resources"
+    install -m 0644 ${./keys/pd-update-ed25519.pub} "$staging/System/Library/PrivateFrameworks/PDUpdate.framework/Resources/update-ed25519.pub"
+    ''}
 
     cat > $staging/usr/libexec/pd-set-hostname <<'EOF'
 #!/bin/sh
@@ -698,6 +704,39 @@ EOF
 ${lib.optionalString (rootFsType == "hfs") ''
     chmod 755 $staging/usr/libexec/pd-root-remount
 ''}
+    # pd-init checks the pending marker before launchd; the helper stages an authenticated update.
+    cat > $staging/usr/libexec/pd-root-remount <<'EOF'
+#!/bin/sh
+if test "$1" = "--update"; then
+  case "${rootFsType}" in
+    hfs|apfs) /sbin/mount -uw / || {
+      echo "pd-root-remount: cannot remount root read-write; leaving update pending" >&2
+      exec /sbin/launchd
+    } ;;
+    ext4) : ;;
+  esac
+  exec /sbin/pd-update-installer
+fi
+case "${rootFsType}" in
+  hfs|apfs) /sbin/mount -uw / ;;
+  ext4) : ;;
+esac
+exit 0
+EOF
+    chmod 755 $staging/usr/libexec/pd-root-remount
+    cat > $staging/System/Library/LaunchDaemons/org.puredarwin.root-remount.plist <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.puredarwin.root-remount</string>
+  <key>ProgramArguments</key><array><string>/usr/libexec/pd-root-remount</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/dev/console</string>
+  <key>StandardErrorPath</key><string>/dev/console</string>
+</dict>
+</plist>
+EOF
     cat > $staging/var/root/.profile <<'EOF'
 test -r /etc/profile && . /etc/profile
 EOF
@@ -1219,6 +1258,7 @@ ${lib.optionalString (ramdiskPrune != []) ''
     ramdisk_img="$PWD/ramdisk.img"
     fakeroot bash <<FAKESCRIPT
     chown -R 0:0 "$staging"
+    if [ -x "$staging/usr/libexec/pd-update-helper" ]; then chmod 4755 "$staging/usr/libexec/pd-update-helper"; fi
     mke2fs -q -F -t ext4 \
       -b 4096 \
       -O ^orphan_file \
@@ -1311,6 +1351,7 @@ ${lib.optionalString (rootFsType == "hfs") ''
     printf 'PDHFSRT1' | dd of=root.img bs=1 seek=$((1024 + 104)) conv=notrunc status=none
     printf 'PDHFSRT1' | dd of=root.img bs=1 seek=$((root_size * 512 - 1024 + 104)) conv=notrunc status=none
 
+    if [ -x "$staging/usr/libexec/pd-update-helper" ]; then chmod 4755 "$staging/usr/libexec/pd-update-helper"; fi
     tar --format=ustar --owner=0 --group=0 --hard-dereference \
       -cf staging.tar -C "$staging" .
     if ! hfsplus root.img untar staging.tar > untar.log 2>&1; then
@@ -1334,7 +1375,8 @@ ${lib.optionalString (rootFsType == "apfs") ''
     mkapfs -L PDROOT root.img
     fakeroot bash <<FAKESCRIPT
     chown -R 0:0 "$staging"
-${ownership}    apfsrw populate root.img "$staging"
+${ownership}    if [ -x "$staging/usr/libexec/pd-update-helper" ]; then chmod 4755 "$staging/usr/libexec/pd-update-helper"; fi
+    apfsrw populate root.img "$staging"
 FAKESCRIPT
     # the boot volume has to be the System role, mkapfs leaves it None and nothing matches boot-uuid
     apfsrw role root.img system
