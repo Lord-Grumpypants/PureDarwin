@@ -553,6 +553,24 @@ EOF
     mkdir -p $staging/System/Library/LaunchDaemons $staging/usr/libexec
     mkdir -p $staging/Library/UpdateCache
     chmod 700 $staging/Library/UpdateCache
+    if [ -x "$staging/usr/libexec/spice-vdagent" ]; then
+      mkdir -p "$staging/System/Library/LaunchAgents"
+      cat > "$staging/System/Library/LaunchAgents/org.puredarwin.spice-vdagent.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.puredarwin.spice-vdagent</string>
+  <key>ProgramArguments</key><array><string>/usr/libexec/spice-vdagent</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><array><string>Aqua</string></array>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>/tmp/spice-vdagent.log</string>
+  <key>StandardErrorPath</key><string>/tmp/spice-vdagent.log</string>
+</dict>
+</plist>
+EOF
+    fi
     ${lib.optionalString (builtins.pathExists ./keys/pd-update-ed25519.pub) ''
     mkdir -p "$staging/System/Library/PrivateFrameworks/PDUpdate.framework/Resources"
     install -m 0644 ${./keys/pd-update-ed25519.pub} "$staging/System/Library/PrivateFrameworks/PDUpdate.framework/Resources/update-ed25519.pub"
