@@ -246,6 +246,18 @@ void IOVirtIOSerial::pollPort()
     }
 }
 
+void IOVirtIOSerial::openPort()
+{
+    fUserOpen = true;
+    if (fChannelNamed) sendControl(kConsolePortOpen, 1);
+}
+
+void IOVirtIOSerial::closePort()
+{
+    fUserOpen = false;
+    if (fChannelNamed) sendControl(kConsolePortOpen, 0);
+}
+
 void IOVirtIOSerial::pollQueues()
 {
     if (!fOnline || !fTransport.isDeviceOk()) { fOnline = false; return; }
@@ -324,17 +336,13 @@ int IOVirtIOSerial::writeData(struct uio *uio)
 
 static int spiceOpen(dev_t, int, int, struct proc *)
 {
-    if (!gSerial || !gSerial->fOnline) return ENXIO;
-    gSerial->fUserOpen = true;
-    if (gSerial->fChannelNamed) gSerial->sendControl(kConsolePortOpen, 1);
+    if (!gSerial || !gSerial->isOnline()) return ENXIO;
+    gSerial->openPort();
     return 0;
 }
 static int spiceClose(dev_t, int, int, struct proc *)
 {
-    if (gSerial) {
-        gSerial->fUserOpen = false;
-        if (gSerial->fChannelNamed) gSerial->sendControl(kConsolePortOpen, 0);
-    }
+    if (gSerial) gSerial->closePort();
     return 0;
 }
 static int spiceRead(dev_t, struct uio *uio, int) { return gSerial ? gSerial->readData(uio) : ENXIO; }
