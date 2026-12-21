@@ -392,6 +392,7 @@ let
     nano = pd.nano;
     less = pd.less;
     vim = pd.vim;
+    htop = pd.htop;
     stty = pd.stty;
     bmake = pd.bmake;
     gnumake = pd.gnumake;
@@ -425,6 +426,8 @@ let
     # plutil and defaults, PureDarwin's own on CoreFoundation
     plutil = pd.plutil;
     defaults = pd.defaults;
+    # PlistBuddy, scutil --get and caffeinate
+    plisttools = pd.plisttools;
     dtrace = pd.dtrace;
     xkbcommon = pd.xkbcommon;
     fastfetch = pd.fastfetch;
@@ -468,6 +471,8 @@ let
     swift-frameworks = pd.swiftFrameworks;
     # SwiftUI and AppIntents, which the minimal images already carry and SwiftUI apps link
     swiftui = pd.swiftui;
+    # Charts, Swift Charts over SwiftUI, which iTerm2 links
+    charts = pd.charts;
     appintents = pd.appintents;
     # CryptoKit.framework, the hash functions the Xcode toolchain links
     cryptokit = pd.cryptokit;
@@ -1186,7 +1191,8 @@ let
       } ''
         mkdir -p root/EFI/BOOT $out
         cp ${kcArm64Sdm670Build}/kernel root/EFI/BOOT/kernel
-        printf '%s' ${lib.escapeShellArg "-v debug=0x218 -nogzalloc_mode keepsyms=1 rd=md0 hid-legacy-shim=1"} > root/EFI/BOOT/boot-args.txt
+        # gopconsole: the kernel log follows the loader's on the splash framebuffer, the uart needs a usb-c debug cable
+        printf '%s' ${lib.escapeShellArg "-v debug=0x218 -nogzalloc_mode keepsyms=1 rd=md0 hid-legacy-shim=1 gopconsole=1"} > root/EFI/BOOT/boot-args.txt
         gzip -9n < ${ramdiskArm64Sdm670Build}/ramdisk.img > root/ramdisk.img.gz
         (cd root && find EFI ramdisk.img.gz | sort | cpio -o -H newc --reproducible --quiet) > initrd.cpio
         # the sdm670 loader: its Image header says text_offset 0x80000, the 3a's ABL refuses a boot image whose
@@ -1660,6 +1666,7 @@ let
           pd.swiftFoundationOverlay
           pd.swiftFrameworks
           pd.swiftui
+          pd.charts
           pd.appintents
           pd.cryptokit
           pd.swiftSystem
@@ -1686,6 +1693,8 @@ let
           # plutil and defaults on CoreFoundation and CFPreferences
           pd.plutil
           pd.defaults
+          # PlistBuddy, scutil --get and caffeinate
+          pd.plisttools
           pd.dtrace
           pd.libzDylib
         ]
@@ -1939,7 +1948,8 @@ let
               (q "-vga") ''"''${PUREDARWIN_VM_VGA:-std}"''
             ]
             ++ lib.optionals pciMmio64 [
-              (q "-fw_cfg") (q "name=opt/ovmf/X-PciMmio64Mb,string=2048")
+              # PUREDARWIN_VM_MMIO64_MB=33554432 puts the 64-bit BARs above 16 TiB, as some firmware does
+              (q "-fw_cfg") ''"name=opt/ovmf/X-PciMmio64Mb,string=''${PUREDARWIN_VM_MMIO64_MB:-2048}"''
             ]
             ++ [
               (q "-drive") ''"if=pflash,format=raw,unit=0,readonly=on,file=$ovmf_code"''
@@ -2493,9 +2503,9 @@ EOF
             cp ${pkgs.OVMF.fd}/FV/OVMF_VARS.fd "$state_dir/OVMF_VARS.fd"
             chmod u+w "$state_dir/OVMF_VARS.fd"
           fi
-          # XNU cannot map OVMF's default 64-bit BAR window, so keep it low
+          # a 2 GB 64-bit BAR window by default, PUREDARWIN_VM_MMIO64_MB=33554432 puts the BARs above 16 TiB
           firmware_args=(
-            -fw_cfg "name=opt/ovmf/X-PciMmio64Mb,string=2048"
+            -fw_cfg "name=opt/ovmf/X-PciMmio64Mb,string=''${PUREDARWIN_VM_MMIO64_MB:-2048}"
             -drive "if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
             -drive "if=pflash,format=raw,file=$state_dir/OVMF_VARS.fd"
           )

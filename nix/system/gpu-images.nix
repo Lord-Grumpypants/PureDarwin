@@ -266,7 +266,8 @@ let
       radeonFirmware iwlwifiFirmwareBuild ]
       # Ladybird as the browser, and the Nox GTK stack image-wayland has with the libraries
       # WebKit and GTK load that the stripped base system leaves out, TLS through glib-networking
-      ++ (with pd.x86_64; [ ladybird-app gtk3Nox cairoNox cairoGobjectNox pangoNox harfbuzzNox libepoxyNox
+      # Ladybird links ffmpeg for media and sdl2 for audio, as on image-wayland
+      ++ (with pd.x86_64; [ ladybird-app ffmpeg sdl2 gtk3Nox cairoNox cairoGobjectNox pangoNox harfbuzzNox libepoxyNox
         atspi2CoreNox dbusNox glib pcre2 libffi gettext libsoup sqlite libpsl nghttp2 libgcrypt
         libgpg-error libtasn1 libwebp gdkPixbuf libxml2 pixman fribidi expat gnutls nettle-shared
         glib-networking ])
@@ -275,7 +276,7 @@ let
       # the command line and build tools image-wayland has: curl and git with their certificates, unzip, xz and bzip2 for
       # Archive Utility, the editors, and make,
       # cmake, meson and the autotools, so the image people download can fetch and build software
-      ++ (with pd.x86_64; [ curl openssl pd.x86_64."certificates-bundle" git bash file nano less vim
+      ++ (with pd.x86_64; [ curl openssl pd.x86_64."certificates-bundle" git bash file nano less vim htop
         unzip xz bzip2 gnumake bmake ninja cmake meson pkgconf gnum4 autoconf automake bison flex python ])
       # the /usr/lib dylibs macOS ships and downloaded apps link: sqlite3 and ncurses (iTerm2), panel and
       # edit (Blender's Python), xar (Sparkle's updater in VLC and iTerm2), APR and APR-util (iTerm2)

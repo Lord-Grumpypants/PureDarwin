@@ -56,6 +56,7 @@
 , securitySource
 , userlandBuild
 , userlandSource
+, userlandSourceFor
 , xkeyboardConfigBuild
 , xlibLocaleBuild
 , xvfbFontsBuild
@@ -382,7 +383,7 @@ let
     libXdmcp = xvfbLibXdmcpArm64Build;
     pdVirglShim = pdVirglShimArm64Build;
     virglWinsysSrc = ./pkgs/mesa/virgl-puredarwin;
-    virglAbiHeader = ../src/Kernel/Extensions/IOVirtIOGPU/IOVirtIOGPU3DShared.h;
+    virglAbiHeader = ../src/Kernel/Extensions/VirtIO/IOVirtIOGPU/IOVirtIOGPU3DShared.h;
     corefoundation = coreFoundationArm64Build;
     iokit = iokitArm64Build;
     inherit (pkgs) meson ninja pkg-config python3 bison flex xorgproto xtrans;
@@ -545,14 +546,14 @@ EOF
     iokit = iokitArm64Build;
     wayland = waylandArm64Build;
     waylandScanner = pkgs.wayland-scanner;
-    src = ../src/Userspace/pddecor;
+    src = ../src/Userspace/Argon/pddecor;
     protocol = ../src/ThirdParty/neuswc/protocol/pd-decoration-v1.xml;
   } // argonAppDeps);
   dockMsmArm64Build = mkArm64Build ./pkgs/apps/dock.nix ({
     librsvg = pkgs.librsvg;
     desktopPictures = pkgs.callPackage ./pkgs/apps/desktop-pictures.nix { };
     libjpeg = pkgs.libjpeg;
-    src = ../src/Userspace/Dock;
+    src = ../src/Userspace/Argon/Dock;
   } // argonAppDeps);
   # CoreAudio and AudioToolbox, the menubar's volume control links them
   audiotoolboxArm64Build = pdArm64.audiotoolbox;
@@ -560,20 +561,20 @@ EOF
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
     audiotoolbox = audiotoolboxArm64Build;
-    src = ../src/Userspace/MenuBar;
+    src = ../src/Userspace/Argon/MenuBar;
   } // argonAppDeps);
   terminalMsmArm64Build = mkArm64Build ./pkgs/apps/terminal.nix ({
-    src = ../src/Userspace/Terminal;
+    src = ../src/Userspace/Argon/Terminal;
   } // argonAppDeps);
   finderMsmArm64Build = mkArm64Build ./pkgs/apps/finder.nix ({
     librsvg = pkgs.librsvg;
-    src = ../src/Userspace/Finder;
-    appinstallSrc = ../src/Userspace/AppInstall;
+    src = ../src/Userspace/Argon/Finder;
+    appinstallSrc = ../src/Userspace/Argon/AppInstall;
     security = securityArm64Build;
   } // argonAppDeps);
   calculatorMsmArm64Build = mkArm64Build ./pkgs/apps/calculator.nix ({
     iokit = iokitArm64Build;
-    src = ../src/Userspace/Calculator;
+    src = ../src/Userspace/Argon/Calculator;
   } // argonAppDeps);
   # the apps the msm desktop had no build of, as the generic desktop has them
   settingsMsmArm64Build = mkArm64Build ./pkgs/apps/settings.nix ({
@@ -582,20 +583,18 @@ EOF
     audiotoolbox = audiotoolboxArm64Build;
     carbon = carbonArm64Build;
     security = securityArm64Build;
-    src = ../src/Userspace/Settings;
+    src = ../src/Userspace/Argon/Settings;
   } // argonAppDeps);
   # the built-in utility apps x86 ships, built with UtilityKit against the msm AppKit
   utilityAppMsmArm64 = args: mkArm64Build ./pkgs/apps/utility-app.nix ({
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
-    src = ../src/Userspace;
   } // argonAppDeps // args);
   utilityAppMsmArm64Builds = map utilityAppMsmArm64 utilityAppArm64Specs;
   # the same apps on the generic AppKit stack and virgl's mesa, for image-arm64-virt-full
   utilityAppArm64Builds = map (args: mkArm64Build ./pkgs/apps/utility-app.nix ({
     librsvg = pkgs.librsvg;
     iokit = iokitArm64Build;
-    src = ../src/Userspace;
   } // argonAppDeps // {
     appkit = pdArm64.appkit;
     quartzcore = pdArm64.quartzcore;
@@ -611,13 +610,13 @@ EOF
   ];
   systemInformationMsmArm64Build = mkArm64Build ./pkgs/apps/system-information.nix ({
     iokit = iokitArm64Build;
-    src = ../src/Userspace/SystemInformation;
+    src = ../src/Userspace/Argon/SystemInformation;
   } // argonAppDeps);
   loginwindowMsmArm64Build = mkArm64Build ./pkgs/apps/loginwindow.nix ({
     iokit = iokitArm64Build;
     systemConfiguration = systemConfigurationArm64Build;
     python3 = pkgs.python3;
-    src = ../src/Userspace/loginwindow;
+    src = ../src/Userspace/Argon/loginwindow;
   } // argonAppDeps);
   # the x13s's desktop: argonDesktopArm64Packages with the msm build of everything that draws through mesa
   # (neuswc, the AppKit stack and the apps). The generic ones link virgl's mesa, and pdVirglShim is virtio's
@@ -865,7 +864,7 @@ EOF
     mkdir -p $out/usr/local
     cp -a ${vulkanCtsArm64Build}/usr/local/deqp-vk $out/usr/local/
     chmod -R u+w $out
-    install -m755 ${../src/Kernel/Extensions/PDDRMmsm/tools/v5-cts/v5-cts.sh} $out/usr/local/deqp-vk/v5-cts.sh
+    install -m755 ${../src/Kernel/Extensions/Graphics/PDDRMmsm/tools/v5-cts/v5-cts.sh} $out/usr/local/deqp-vk/v5-cts.sh
   '';
   # the offscreen triangle, loader only
   pdvktriMsmArm64Build = mkArm64Build ./pkgs/gpu/pdvktri.nix {
@@ -903,7 +902,7 @@ EOF
     du -sh $out
   '';
   neuswcMsmArm64Build = mkArm64Build ./pkgs/wayland/neuswc.nix {
-    pdwmSource = ../src/Userspace/pdwm/pdwm.c;
+    pdwmSource = ../src/Userspace/Argon/pdwm/pdwm.c;
     corefoundation = coreFoundationArm64Build;
     fontconfig = fontconfigArm64Build;
     freetype = freetype2Arm64Build;
@@ -1362,11 +1361,9 @@ EOF
       enableUserspace = false;
       installUserland = false;
       installKernel = false;
-      # No prebuiltLibSystem here: src/CMakeLists.txt treats a prebuilt
-      # libSystem and add_subdirectory(Libraries) as mutually exclusive
-      # branches, so passing one would leave the DiskArbitration target
-      # undefined. SystemConfiguration is built the same way for the same
-      # reason.
+      # the arm64 libSystem's link stub, src/Libraries configures only its headers
+      prebuiltLibSystem = libSystemArm64Build;
+      libSystemHeadersOnly = true;
       puredarwinArch = "arm64";
       inherit arm64CrossToolchain;
       extraCmakeFlags = [
@@ -1405,6 +1402,7 @@ EOF
   securityArm64Build = mkArm64Build ./pkgs/apple/security.nix {
     pname = "puredarwin-security-arm64";
     puredarwinArch = "arm64";
+    libSystem = libSystemArm64Build;
     inherit mkPureDarwinBuild arm64CrossToolchain;
     corefoundation = coreFoundationArm64Build;
     libobjc = libobjcArm64Build;
@@ -1421,6 +1419,7 @@ EOF
     else symptomReporterBuild.override {
       puredarwinArch = "arm64";
       inherit arm64CrossToolchain;
+      prebuiltLibSystem = libSystemArm64Build;
     };
   systemConfigurationArm64Build =
   let base = mkSystemConfigurationBuild {
@@ -1429,6 +1428,7 @@ EOF
     security = securityArm64Build;
     iokit = iokitArm64Build;
     symptomReporter = symptomReporterArm64Build;
+    libSystem = libSystemArm64Build;
   };
   in if base == null then null else base.override {
     puredarwinArch = "arm64";
@@ -1546,7 +1546,7 @@ EOF
   pdVirglShimArm64Build =
   (mkPureDarwinBuild {
       pname = "puredarwin-pd-virgl-shim-arm64";
-      src = userlandSource;
+      src = userlandSourceFor "puredarwin-pd-virgl-shim-source" [ "Graphics/pd-virgl-shim" ];
       buildTargets = [ "pd_virgl_shim" ];
       enableProjects = false;
       enableKernel = false;
@@ -1562,7 +1562,7 @@ EOF
         mkdir -p $out/usr/lib $out/include
         ar=${arm64CrossToolchain}/bin/arm64-apple-darwin20.4-ar
         mkdir -p repack && ( cd repack && \
-          "$ar" x ../build-nix/src/Userspace/pd-virgl-shim/libpd_virgl_shim.a )
+          "$ar" x ../build-nix/src/Userspace/Graphics/pd-virgl-shim/libpd_virgl_shim.a )
         ${arm64CrossToolchain}/bin/arm64-apple-darwin20.4-clang \
           -dynamiclib -fuse-ld=${nativeLd}/bin/ld -nostdlib \
           -L${libSystemArm64Build}/usr/lib \
@@ -1650,8 +1650,7 @@ EOF
     libobjc = libobjcArmv6Build;
     compilerRt = compilerRtArmv6Build;
   };
-  # No prebuiltLibSystem here: that takes the prebuilt_libsystem.cmake branch in
-  # src/CMakeLists.txt, which skips Libraries/ entirely and with it IOKitCF.
+  # keeps the base's prebuilt root, an archive links nothing against it
   iokitCFStaticArmv6Build = iokitCFStaticBuild.override {
     puredarwinArch = "armv6";
     compilerRt = compilerRtArmv6Build;

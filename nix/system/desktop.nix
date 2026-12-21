@@ -224,7 +224,6 @@ let
       windowserver = windowserverBuild;
       openglFramework = openglFrameworkNoxBuild;
       mesa = mesaNoxBuild;
-      src = ../../src/Userspace;
     } // args);
   textEditorBuild = pd.x86_64.text-editor;
   activityBuild = pd.x86_64.activity;
