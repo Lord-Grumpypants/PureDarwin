@@ -121,7 +121,7 @@ jobs:
           openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
           openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
           cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
-          UPDATE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
+          UPDATE_BUILD="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductBuildVersion"])' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
           archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update.tar.xz"
           PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" x86_64
       - name: Unmount root and detach image
@@ -175,7 +175,7 @@ jobs:
 
   package-arm64:
     needs: build-arm64-image
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       UPDATE_ARCH: arm64
@@ -233,7 +233,7 @@ jobs:
           openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
           openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
           cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
-          UPDATE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
+          UPDATE_BUILD="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductBuildVersion"])' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
           archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update-arm64.tar.xz"
           PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" arm64
       - name: Unmount root and detach image
