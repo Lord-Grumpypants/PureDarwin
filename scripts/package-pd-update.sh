@@ -71,7 +71,11 @@ with tarfile.open(output, "w", format=tarfile.PAX_FORMAT) as archive:
         archive.add(path, arcname=name, recursive=True, filter=root_owner)
 PY
 xz -T0 -9e -c "$TMP/update.tar" > "$TMP/update.tar.xz"
-HASH=$(shasum -a 256 "$TMP/update.tar.xz" | awk '{print $1}')
+if command -v shasum >/dev/null 2>&1; then
+  HASH=$(shasum -a 256 "$TMP/update.tar.xz" | awk '{print $1}')
+else
+  HASH=$(sha256sum "$TMP/update.tar.xz" | awk '{print $1}')
+fi
 SIZE=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$TMP/update.tar.xz")
 {
   if [ "$ARCH" = arm64 ]; then
