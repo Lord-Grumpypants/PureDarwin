@@ -35,7 +35,12 @@ jobs:
 
       - name: Build compressed ARM64 Virt Full release
         run: |
-          nix build -L --print-build-logs -o result .#hydraJobs.release.arm64-virt-full
+          nix build -L --print-build-logs \
+            --option fallback true \
+            --option connect-timeout 10 \
+            --option filetransfer-retry-attempts 2 \
+            --option filetransfer-retry-delay 1000 \
+            -o result .#hydraJobs.release.arm64-virt-full
           echo "Release output:"
           ls -lah result
           find -L result -maxdepth 2 -type f -print
