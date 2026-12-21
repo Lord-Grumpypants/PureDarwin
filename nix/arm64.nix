@@ -1955,6 +1955,7 @@ EOF
     puredarwinArch = "arm64";
     inherit arm64CrossToolchain;
     prebuiltLibSystem = libSystemArm64Build;
+    extraCmakeFlags = [ "-DPD_OPENSSL_PREFIX=${opensslArm64Build}" "-DPD_XZ_PREFIX=${xzArm64Build}" ];
     # the xorg drivers build against the arm64 server sdk
     xorgDriverIncludes = [
       "${xorgNoGlxArm64Build}/usr/include/xorg"
