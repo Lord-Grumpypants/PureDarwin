@@ -1,0 +1,21 @@
+name: Dispatch signed PureDarwin update
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: PureDarwin update version
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    uses: Lord-Grumpypants/PureDarwin/.github/workflows/publish-update.yml@upstream-main
+    with:
+      version: ${{ inputs.version }}
+    secrets: inherit
