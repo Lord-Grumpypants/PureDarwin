@@ -1389,7 +1389,8 @@ ${lib.optionalString (rootFsType == "ext4") ''
     # not root. That breaks anything that checks for root ownership. This fixes that issue.
     fakeroot bash <<FAKESCRIPT
     chown -R 0:0 "$staging"
-${ownership}    mke2fs -q -F -t ext4 \
+${ownership}    if [ -x "$staging/usr/libexec/pd-update-helper" ]; then chmod 4755 "$staging/usr/libexec/pd-update-helper"; fi
+    mke2fs -q -F -t ext4 \
       -b 4096 \
       -O ^orphan_file \
       -L darwin-ext4 ${lib.optionalString (rootUUID != null) "-U ${rootUUID} "}\
