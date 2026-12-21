@@ -55,6 +55,7 @@ add_subdirectory(VirtIO/IOVirtIOFamily)
 add_subdirectory(VirtIO/IOVirtIOGPU)
 add_subdirectory(VirtIO/IOVirtIONet)
 add_subdirectory(VirtIO/IOVirtIOInput)
+add_subdirectory(VirtIO/IOVirtIOSerial)
 add_subdirectory(VirtIO/IOVirtIOBlock)
 if(PUREDARWIN_ARCH STREQUAL "x86_64")
     add_subdirectory(Platform/PDHyperV)
@@ -198,7 +199,7 @@ add_dependencies(kexts
     AppleUSBEHCI.kext AppleUSBOHCI.kext AppleUSBUHCI.kext
     RavynAHCIPort.kext RavynXHCIPort.kext
     IOGOPFramebuffer.kext IOVirtIOFamily.kext IOVirtIOGPU.kext IOVirtIONet.kext
-    IOVirtIOBlock.kext
+    IOVirtIOBlock.kext IOVirtIOSerial.kext
     IOHIDFamily.kext IONetworkingFamily.kext PDE1000.kext
     IO80211Family.kext PDQwx.kext
     IOAudioFamily.kext RavynHDAudio.kext PDUSBAudio.kext PDUSBVideo.kext
