@@ -17,10 +17,10 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Check out upstream-main
+      - name: Check out selected workflow branch
         uses: actions/checkout@v4
         with:
-          ref: upstream-main
+          ref: ${{ github.ref }}
           submodules: true
 
       - name: Install Nix
