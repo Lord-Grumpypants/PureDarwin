@@ -6,7 +6,8 @@ target_include_directories(IOVirtIOSerial.kext PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../IOVirtIOFamily
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Platform/IOPCIFamily/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../xnu/EXTERNAL_HEADERS)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../xnu/EXTERNAL_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../xnu/bsd)
 target_link_libraries(IOVirtIOSerial.kext PRIVATE xnu_kernel_private_headers)
 target_compile_definitions(IOVirtIOSerial.kext PRIVATE __PRIVATE_SPI__)
 target_compile_options(IOVirtIOSerial.kext PRIVATE
