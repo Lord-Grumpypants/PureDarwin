@@ -7,9 +7,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
-#include <IOKit/IORecursiveLock.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../IOVirtIOFamily/IOVirtIOTransport.h"
+
+struct uio;
 
 class IOVirtIOSerial : public IOService {
     OSDeclareDefaultStructors(IOVirtIOSerial)
@@ -21,6 +23,9 @@ public:
     void free() override;
     int readData(struct uio *uio);
     int writeData(struct uio *uio);
+    bool isOnline() const { return fOnline; }
+    void openPort();
+    void closePort();
 private:
     enum { kRxCapacity = 65536, kBufferSize = 4096, kControlSize = 128 };
     IOPCIDevice *fPCI;
