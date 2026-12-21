@@ -10,6 +10,7 @@
 #include <sys/errno.h>
 #include <sys/types.h>
 #include <sys/select.h>
+#include <sys/fcntl.h>
 #include <sys/systm.h>
 #include <miscfs/devfs/devfs.h>
 
@@ -169,7 +170,7 @@ bool IOVirtIOSerial::sendControl(uint16_t event, uint16_t value)
 
 bool IOVirtIOSerial::sendPortData(const void *bytes, size_t length)
 {
-    if (!fOnline || !fChannelNamed || !fHostOpen || length == 0 || length > kBufferSize)
+    if (!fOnline || !fChannelNamed || length == 0 || length > kBufferSize)
         return false;
     IOLockLock(fTxLock);
     bcopy(bytes, fPortTx->getBytesNoCopy(), length);
@@ -303,7 +304,7 @@ void IOVirtIOSerial::unregisterDeviceNode()
     }
 }
 
-int IOVirtIOSerial::readData(struct uio *uio)
+int IOVirtIOSerial::readData(struct uio *uio, int flags)
 {
     if (uio_resid(uio) <= 0) return 0;
     for (;;) {
@@ -318,6 +319,7 @@ int IOVirtIOSerial::readData(struct uio *uio)
         }
         IOLockUnlock(fRingLock);
         if (!fOnline) return EIO;
+        if (flags & FNONBLOCK) return EWOULDBLOCK;
         IOSleep(1);
     }
 }
@@ -345,7 +347,7 @@ static int spiceClose(dev_t, int, int, struct proc *)
     if (gSerial) gSerial->closePort();
     return 0;
 }
-static int spiceRead(dev_t, struct uio *uio, int) { return gSerial ? gSerial->readData(uio) : ENXIO; }
+static int spiceRead(dev_t, struct uio *uio, int flags) { return gSerial ? gSerial->readData(uio, flags) : ENXIO; }
 static int spiceWrite(dev_t, struct uio *uio, int) { return gSerial ? gSerial->writeData(uio) : ENXIO; }
 
 void IOVirtIOSerial::stop(IOService *provider)
