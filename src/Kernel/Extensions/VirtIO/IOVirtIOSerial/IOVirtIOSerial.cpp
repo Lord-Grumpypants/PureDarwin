@@ -305,22 +305,21 @@ void IOVirtIOSerial::unregisterDeviceNode()
 
 int IOVirtIOSerial::readData(struct uio *uio)
 {
-    while (uio_resid(uio) > 0) {
+    if (uio_resid(uio) <= 0) return 0;
+    for (;;) {
         IOLockLock(fRingLock);
-        if (fRxTail == fRxHead) {
+        if (fRxTail != fRxHead) {
+            size_t available = fRxHead >= fRxTail ? fRxHead - fRxTail : kRxCapacity - fRxTail;
+            size_t n = MIN((size_t)uio_resid(uio), available);
+            int error = uiomove(&fRxRing[fRxTail], (int)n, uio);
+            if (!error) fRxTail = (fRxTail + (uint32_t)n) % kRxCapacity;
             IOLockUnlock(fRingLock);
-            if (!fOnline) return EIO;
-            IOSleep(1);
-            continue;
+            return error;
         }
-        size_t available = fRxHead >= fRxTail ? fRxHead - fRxTail : kRxCapacity - fRxTail;
-        size_t n = MIN((size_t)uio_resid(uio), available);
-        int error = uiomove(&fRxRing[fRxTail], (int)n, uio);
-        if (!error) fRxTail = (fRxTail + (uint32_t)n) % kRxCapacity;
         IOLockUnlock(fRingLock);
-        if (error) return error;
+        if (!fOnline) return EIO;
+        IOSleep(1);
     }
-    return 0;
 }
 
 int IOVirtIOSerial::writeData(struct uio *uio)
