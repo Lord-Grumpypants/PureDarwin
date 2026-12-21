@@ -40,6 +40,7 @@ static int spiceOpen(dev_t, int, int, struct proc *);
 static int spiceClose(dev_t, int, int, struct proc *);
 static int spiceRead(dev_t, struct uio *, int);
 static int spiceWrite(dev_t, struct uio *, int);
+static int spiceSelect(dev_t, int, void *, struct proc *);
 static struct cdevsw gCdevsw = NO_CDEVICE;
 static bool gCdevswInstalled = false;
 static int gCdevMajor = -1;
@@ -55,6 +56,7 @@ bool IOVirtIOSerial::init(OSDictionary *properties)
     bzero(&fCtrlRxQ, sizeof(fCtrlRxQ)); bzero(&fCtrlTxQ, sizeof(fCtrlTxQ));
     bzero(&fPortRxQ, sizeof(fPortRxQ)); bzero(&fPortTxQ, sizeof(fPortTxQ));
     bzero(fRxRing, sizeof(fRxRing));
+    bzero(&fSelInfo, sizeof(fSelInfo));
     return true;
 }
 
@@ -199,6 +201,7 @@ void IOVirtIOSerial::appendReceived(const uint8_t *bytes, size_t length)
         fRxHead = next;
     }
     IOLockUnlock(fRingLock);
+    selwakeup(&fSelInfo);
 }
 
 void IOVirtIOSerial::pollControl()
@@ -260,6 +263,20 @@ void IOVirtIOSerial::closePort()
     if (fChannelNamed) sendControl(kConsolePortOpen, 0);
 }
 
+bool IOVirtIOSerial::hasReceivedData()
+{
+    if (!fRingLock) return false;
+    IOLockLock(fRingLock);
+    bool ready = fRxHead != fRxTail;
+    IOLockUnlock(fRingLock);
+    return ready;
+}
+
+void IOVirtIOSerial::recordSelect(struct proc *p, void *wql)
+{
+    selrecord(p, &fSelInfo, wql);
+}
+
 void IOVirtIOSerial::pollQueues()
 {
     if (!fOnline || !fTransport.isDeviceOk()) { fOnline = false; return; }
@@ -282,6 +299,7 @@ bool IOVirtIOSerial::registerDeviceNode()
     if (!gCdevswInstalled) {
         gCdevsw.d_open = spiceOpen; gCdevsw.d_close = spiceClose;
         gCdevsw.d_read = spiceRead; gCdevsw.d_write = spiceWrite;
+        gCdevsw.d_select = spiceSelect;
         gCdevsw.d_type = D_TTY;
         gCdevMajor = cdevsw_add(-1, &gCdevsw);
         if (gCdevMajor < 0) return false;
@@ -349,6 +367,16 @@ static int spiceClose(dev_t, int, int, struct proc *)
 }
 static int spiceRead(dev_t, struct uio *uio, int flags) { return gSerial ? gSerial->readData(uio, flags) : ENXIO; }
 static int spiceWrite(dev_t, struct uio *uio, int) { return gSerial ? gSerial->writeData(uio) : ENXIO; }
+static int spiceSelect(dev_t, int which, void *wql, struct proc *p)
+{
+    if (!gSerial) return 0;
+    if (which == 1) {
+        if (gSerial->hasReceivedData()) return 1;
+        gSerial->recordSelect(p, wql);
+        return gSerial->hasReceivedData() ? 1 : 0;
+    }
+    return which == 2;
+}
 
 void IOVirtIOSerial::stop(IOService *provider)
 {
