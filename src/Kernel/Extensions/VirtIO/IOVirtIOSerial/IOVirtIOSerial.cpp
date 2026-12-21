@@ -9,6 +9,7 @@
 #include <sys/uio.h>
 #include <sys/errno.h>
 #include <sys/types.h>
+#include <sys/select.h>
 #include <sys/systm.h>
 #include <miscfs/devfs/devfs.h>
 
