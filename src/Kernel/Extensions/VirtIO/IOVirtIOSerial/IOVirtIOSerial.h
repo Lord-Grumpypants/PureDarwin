@@ -13,6 +13,7 @@
 #include "../IOVirtIOFamily/IOVirtIOTransport.h"
 
 struct uio;
+struct proc;
 
 class IOVirtIOSerial : public IOService {
     OSDeclareDefaultStructors(IOVirtIOSerial)
