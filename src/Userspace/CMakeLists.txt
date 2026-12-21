@@ -58,3 +58,6 @@ pd_add_userspace(CLI/Network/wifiutil)
 pd_add_userspace(CLI/System/wslinit)
 pd_add_userspace(Argon/X11/xf86-input-puredarwin)
 pd_add_userspace(Argon/X11/xf86-video-puredarwingop)
+
+pd_add_userspace(pd-init)
+pd_add_userspace(pd-update-installer)
