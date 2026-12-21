@@ -3213,7 +3213,7 @@ in
               installUserland = true;
               installKernel = false;
               prebuiltLibSystem = self.libSystem;
-              extraCmakeFlags = [ "-DPD_OPENSSL_PREFIX=${self.openssl}" "-DPD_XZ_PREFIX=${self.xz}" ];
+              extraCmakeFlags = [ "-DPUREDARWIN_COREFOUNDATION_PREFIX=${self.corefoundation}" "-DPD_OPENSSL_PREFIX=${self.openssl}" "-DPD_XZ_PREFIX=${self.xz}" ];
               xorgDriverIncludes = [
                 "${self.xorg}/usr/include/xorg"
                 "${self.xorg}/usr/include"
