@@ -21,7 +21,7 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
-    int readData(struct uio *uio);
+    int readData(struct uio *uio, int flags);
     int writeData(struct uio *uio);
     bool isOnline() const { return fOnline; }
     void openPort();
