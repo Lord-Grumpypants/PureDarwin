@@ -160,7 +160,7 @@ bool IOVirtIOSerial::sendControl(uint16_t event, uint16_t value)
         uint16_t completed = 0;
         ok = fTransport.pollForCompletion(&fCtrlTxQ, 1000, 0, &completed);
         if (ok) fTransport.freeDescChain(&fCtrlTxQ, completed);
-        else fTransport.freeDescChain(&fCtrlTxQ, (uint16_t)head);
+        else fOnline = false;
     }
     IOLockUnlock(fTxLock);
     return ok;
@@ -180,7 +180,7 @@ bool IOVirtIOSerial::sendPortData(const void *bytes, size_t length)
         uint16_t completed = 0;
         ok = fTransport.pollForCompletion(&fPortTxQ, 1000, 0, &completed);
         if (ok) fTransport.freeDescChain(&fPortTxQ, completed);
-        else fTransport.freeDescChain(&fPortTxQ, (uint16_t)head);
+        else fOnline = false;
     }
     IOLockUnlock(fTxLock);
     return ok;
@@ -210,8 +210,8 @@ void IOVirtIOSerial::pollControl()
                 length > sizeof(ConsoleControl)) {
                 const char *name = (const char *)(raw + sizeof(ConsoleControl));
                 size_t n = length - sizeof(ConsoleControl);
-                if (n >= sizeof("com.redhat.spice.0") &&
-                    !strncmp(name, "com.redhat.spice.0", sizeof("com.redhat.spice.0"))) {
+                if (n >= sizeof("com.redhat.spice.0") - 1 &&
+                    !strncmp(name, "com.redhat.spice.0", sizeof("com.redhat.spice.0") - 1)) {
                     fPortId = (uint16_t)msg->id;
                     fChannelNamed = true;
                     IOLog("IOVirtIOSerial: found SPICE port id=%u\n", fPortId);
