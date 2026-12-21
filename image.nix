@@ -563,7 +563,7 @@ EOF
   <key>Label</key><string>org.puredarwin.spice-vdagent</string>
   <key>ProgramArguments</key><array><string>/usr/libexec/spice-vdagent</string></array>
   <key>RunAtLoad</key><true/>
-  <key>LimitLoadToSessionType</key><array><string>Aqua</string></array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>/tmp/spice-vdagent.log</string>
   <key>StandardErrorPath</key><string>/tmp/spice-vdagent.log</string>
