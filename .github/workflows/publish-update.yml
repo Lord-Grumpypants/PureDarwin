@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      UPDATE_IMAGE: nvidia-580
+      UPDATE_IMAGE: full
     steps:
       - uses: actions/checkout@v4
         with:
