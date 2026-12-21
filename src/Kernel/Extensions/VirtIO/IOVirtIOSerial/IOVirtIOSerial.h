@@ -8,6 +8,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOLib.h>
+#include <sys/select.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../IOVirtIOFamily/IOVirtIOTransport.h"
 
@@ -26,6 +27,8 @@ public:
     bool isOnline() const { return fOnline; }
     void openPort();
     void closePort();
+    bool hasReceivedData();
+    void recordSelect(struct proc *p, void *wql);
 private:
     enum { kRxCapacity = 65536, kBufferSize = 4096, kControlSize = 128 };
     IOPCIDevice *fPCI;
@@ -35,6 +38,7 @@ private:
     IOWorkLoop *fWorkLoop;
     IOTimerEventSource *fTimer;
     IOLock *fRingLock, *fTxLock;
+    struct selinfo fSelInfo;
     uint8_t fRxRing[kRxCapacity];
     uint32_t fRxHead, fRxTail;
     uint16_t fPortId, fCtrlRxDesc, fPortRxDesc;
