@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      UPDATE_IMAGE: nvidia-580-installer
+      UPDATE_IMAGE: nvidia-580
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,7 +64,7 @@ jobs:
 
   package-x86_64:
     needs: build-x86_64-image
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
       UPDATE_ARCH: x86_64
@@ -78,13 +78,13 @@ jobs:
           name: puredarwin-x86_64-image
           path: ${{ runner.temp }}/image
       - name: Install image tools
-        run: brew install zstd
+        run: sudo apt-get update && sudo apt-get install -y xz-utils zstd openssl python3
       - name: Validate inputs
         run: |
           set -euo pipefail
           test -n "$PD_UPDATE_SIGNING_KEY_B64"
           test -n "$UPDATE_VERSION"
-      - name: Decompress and mount APFS root read-only
+      - name: Decompress and mount ext4 root read-only
         id: rootfs
         shell: bash
         run: |
@@ -92,39 +92,17 @@ jobs:
           image="$RUNNER_TEMP/image/puredarwin-x86_64.img.zst"
           zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-x86_64.img"
           mkdir -p "$RUNNER_TEMP/system-root"
-          disk="$(hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/puredarwin-x86_64.img" | awk '/^\/dev\/disk[0-9]+/ {print $1; exit}')"
-          test -n "$disk"
-          echo "disk=$disk" >> "$GITHUB_OUTPUT"
+          loopdev="$(sudo losetup --find --show --partscan "$RUNNER_TEMP/puredarwin-x86_64.img")"
+          echo "loopdev=$loopdev" >> "$GITHUB_OUTPUT"
+          sudo udevadm settle
+          partition="${loopdev}p2"
           for attempt in {1..30}; do
-            volume="$(diskutil apfs list -plist | python3 -c '
-          import plistlib, sys
-          data = plistlib.loads(sys.stdin.buffer.read())
-          def find_volume(obj):
-              if isinstance(obj, dict):
-                  name = obj.get("APFSVolumeName") or obj.get("VolumeName") or obj.get("Name")
-                  device = obj.get("DeviceIdentifier")
-                  if name == "PDROOT" and device:
-                      return device
-                  for value in obj.values():
-                      found = find_volume(value)
-                      if found:
-                          return found
-              elif isinstance(obj, list):
-                  for value in obj:
-                      found = find_volume(value)
-                      if found:
-                          return found
-              return None
-          volume = find_volume(data)
-          if volume:
-              print(volume)
-          ')"
-            if [[ -n "$volume" ]]; then break; fi
-            sleep 2
+            [[ -b "$partition" ]] && break
+            sleep 1
+            sudo udevadm settle
           done
-          test -n "$volume" || { echo "::error::Could not find the PDROOT APFS volume in attached x86_64 image"; diskutil apfs list; exit 1; }
-          echo "volume=$volume" >> "$GITHUB_OUTPUT"
-          diskutil mount readOnly -mountPoint "$RUNNER_TEMP/system-root" "$volume"
+          test -b "$partition" || { echo "::error::Root partition not found on x86_64 image"; lsblk; exit 1; }
+          sudo mount -o ro,noload "$partition" "$RUNNER_TEMP/system-root"
           test -d "$RUNNER_TEMP/system-root/System"
           test -d "$RUNNER_TEMP/system-root/usr"
           test -x "$RUNNER_TEMP/system-root/bin/neuswc"
@@ -146,14 +124,13 @@ jobs:
           UPDATE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
           archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update.tar.xz"
           PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" x86_64
-      - name: Unmount APFS and detach image
+      - name: Unmount root and detach image
         if: always()
         shell: bash
         run: |
-          disk="${{ steps.rootfs.outputs.disk }}"
-          volume="${{ steps.rootfs.outputs.volume }}"
-          if [[ -n "$volume" ]]; then diskutil unmount "$volume" 2>/dev/null || true; fi
-          if [[ -n "$disk" ]]; then hdiutil detach "$disk" 2>/dev/null || hdiutil detach -force "$disk" 2>/dev/null || true; fi
+          loopdev="${{ steps.rootfs.outputs.loopdev }}"
+          sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
+          if [[ -n "$loopdev" ]]; then sudo losetup -d "$loopdev" 2>/dev/null || true; fi
       - uses: actions/upload-artifact@v4
         with:
           name: pd-update-x86_64
@@ -174,8 +151,8 @@ jobs:
             accept-flake-config = true
             extra-substituters = https://hydra.lab004.dev
             extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
-      - name: Build ARM64 Argon APFS image
-        run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.arm64-virt-wayland-argon"
+      - name: Build ARM64 Virt Full image
+        run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.arm64-virt-full"
       - name: Compress image for transfer
         run: |
           set -euo pipefail
@@ -218,7 +195,7 @@ jobs:
           set -euo pipefail
           test -n "$PD_UPDATE_SIGNING_KEY_B64"
           test -n "$UPDATE_VERSION"
-      - name: Decompress and mount APFS root read-only
+      - name: Decompress and mount ext4 root read-only
         id: rootfs
         shell: bash
         run: |
@@ -226,45 +203,17 @@ jobs:
           image="$RUNNER_TEMP/image/puredarwin-arm64.img.zst"
           zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-arm64.img"
           mkdir -p "$RUNNER_TEMP/system-root"
-          disk="$(hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage "$RUNNER_TEMP/puredarwin-arm64.img" | awk '/^\/dev\/disk[0-9]+/ {print $1; exit}')"
-          test -n "$disk"
-          echo "disk=$disk" >> "$GITHUB_OUTPUT"
+          loopdev="$(sudo losetup --find --show --partscan "$RUNNER_TEMP/puredarwin-arm64.img")"
+          echo "loopdev=$loopdev" >> "$GITHUB_OUTPUT"
+          sudo udevadm settle
+          partition="${loopdev}p2"
           for attempt in {1..30}; do
-            volume="$(diskutil apfs list -plist | python3 -c '
-          import plistlib, sys
-          data = plistlib.loads(sys.stdin.buffer.read())
-          def find_volume(obj):
-              if isinstance(obj, dict):
-                  # The APFS plist schema uses APFSVolumeName on
-                  # current macOS releases; older output used VolumeName.
-                  name = (
-                      obj.get("APFSVolumeName")
-                      or obj.get("VolumeName")
-                      or obj.get("Name")
-                  )
-                  device = obj.get("DeviceIdentifier")
-                  if name == "PDROOT" and device:
-                      return device
-                  for value in obj.values():
-                      found = find_volume(value)
-                      if found:
-                          return found
-              elif isinstance(obj, list):
-                  for value in obj:
-                      found = find_volume(value)
-                      if found:
-                          return found
-              return None
-          volume = find_volume(data)
-          if volume:
-              print(volume)
-          ')"
-            if [[ -n "$volume" ]]; then break; fi
-            sleep 2
+            [[ -b "$partition" ]] && break
+            sleep 1
+            sudo udevadm settle
           done
-          test -n "$volume" || { echo "::error::Could not find the PDROOT APFS volume in attached image"; diskutil apfs list; exit 1; }
-          echo "volume=$volume" >> "$GITHUB_OUTPUT"
-          diskutil mount readOnly -mountPoint "$RUNNER_TEMP/system-root" "$volume"
+          test -b "$partition" || { echo "::error::Root partition not found on ARM64 image"; lsblk; exit 1; }
+          sudo mount -o ro,noload "$partition" "$RUNNER_TEMP/system-root"
           test -d "$RUNNER_TEMP/system-root/System"
           test -d "$RUNNER_TEMP/system-root/usr"
           test -x "$RUNNER_TEMP/system-root/bin/neuswc"
@@ -287,14 +236,13 @@ jobs:
           UPDATE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
           archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update-arm64.tar.xz"
           PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" arm64
-      - name: Unmount APFS and detach image
+      - name: Unmount root and detach image
         if: always()
         shell: bash
         run: |
-          disk="${{ steps.rootfs.outputs.disk }}"
-          volume="${{ steps.rootfs.outputs.volume }}"
-          if [[ -n "$volume" ]]; then diskutil unmount "$volume" 2>/dev/null || true; fi
-          if [[ -n "$disk" ]]; then hdiutil detach "$disk" 2>/dev/null || hdiutil detach -force "$disk" 2>/dev/null || true; fi
+          loopdev="${{ steps.rootfs.outputs.loopdev }}"
+          sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
+          if [[ -n "$loopdev" ]]; then sudo losetup -d "$loopdev" 2>/dev/null || true; fi
       - uses: actions/upload-artifact@v4
         with:
           name: pd-update-arm64
