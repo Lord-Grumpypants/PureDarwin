@@ -1,6 +1,7 @@
 // Tiny SPICE clipboard agent for PureDarwin's VirtIO serial channel.
 // Build: clang -O2 -Wall -framework AppKit -o spice-vdagent spice-vdagent.m
-#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <AppKit/NSPasteboard.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
