@@ -41,7 +41,12 @@ static int spiceClose(dev_t, int, int, struct proc *);
 static int spiceRead(dev_t, struct uio *, int);
 static int spiceWrite(dev_t, struct uio *, int);
 static int spiceSelect(dev_t, int, void *, struct proc *);
-static struct cdevsw gCdevsw = NO_CDEVICE;
+static struct cdevsw gCdevsw = {
+    eno_opcl, eno_opcl, eno_rdwrt, eno_rdwrt,
+    eno_ioctl, eno_stop, eno_reset, 0,
+    spiceSelect, eno_mmap, eno_strat, eno_getc,
+    eno_putc, 0
+};
 static bool gCdevswInstalled = false;
 static int gCdevMajor = -1;
 
@@ -330,7 +335,7 @@ int IOVirtIOSerial::readData(struct uio *uio, int flags)
         if (fRxTail != fRxHead) {
             size_t available = fRxHead >= fRxTail ? fRxHead - fRxTail : kRxCapacity - fRxTail;
             size_t n = MIN((size_t)uio_resid(uio), available);
-            int error = uiomove(&fRxRing[fRxTail], (int)n, uio);
+            int error = uiomove(reinterpret_cast<const char *>(&fRxRing[fRxTail]), (int)n, uio);
             if (!error) fRxTail = (fRxTail + (uint32_t)n) % kRxCapacity;
             IOLockUnlock(fRingLock);
             return error;
@@ -347,7 +352,7 @@ int IOVirtIOSerial::writeData(struct uio *uio)
     uint8_t buffer[kBufferSize];
     while (uio_resid(uio) > 0) {
         size_t n = MIN((size_t)uio_resid(uio), (size_t)kBufferSize);
-        int error = uiomove(buffer, (int)n, uio);
+        int error = uiomove(reinterpret_cast<const char *>(buffer), (int)n, uio);
         if (error) return error;
         if (!sendPortData(buffer, n)) return EIO;
     }
