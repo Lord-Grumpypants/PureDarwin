@@ -188,7 +188,7 @@ let
   userlandSourceFor = name: dirs: stripOsfmkImpl (sourceWith name
     (userlandCommon ++ map (d: "src/Userspace/${d}") dirs));
   # the command line tools and daemons, the Argon apps build from their own directories
-  userlandSource = userlandSourceFor "puredarwin-userland-source" [ "CLI" "Daemons" "Tests" "Argon/X11" ];
+  userlandSource = userlandSourceFor "puredarwin-userland-source" [ "CLI" "Daemons" "Tests" "Argon/X11" "pd-init" "pd-update-installer" ];
   cctoolsSource = stripOsfmkImpl (sourceWith "puredarwin-cctools-source" ([
     "src/Kernel/xnu/osfmk"
     "src/Libraries/IOKit"
