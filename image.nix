@@ -722,7 +722,6 @@ EOF
 ${lib.optionalString (rootFsType == "hfs") ''
     chmod 755 $staging/usr/libexec/pd-root-remount
 ''}
-    # pd-init checks the pending marker before launchd; the helper stages an authenticated update.
     cat > $staging/usr/libexec/pd-root-remount <<'EOF'
 #!/bin/sh
 if test "$1" = "--update"; then
