@@ -143,11 +143,6 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Argon/X11/xf86-video-puredarwingop/CMakeLists.txt")
     add_subdirectory(Argon/X11/xf86-video-puredarwingop)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pd-init/CMakeLists.txt")
-
-    add_subdirectory(pd-init)
-
-endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pd-update-installer/CMakeLists.txt")
     add_subdirectory(pd-update-installer)
 endif()
