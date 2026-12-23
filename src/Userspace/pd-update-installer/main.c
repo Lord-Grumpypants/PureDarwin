@@ -395,7 +395,12 @@ static int install_node(const char *rel, int *count)
     if(++g_ops>=MAX_OPS-1)return -1;
     int had=exists(live);
     if(append_journal(had?'E':'N',rel)||mkparents(live))return -1;
-    if(had&&(mkparents(saved)||rename(live,saved)))return -1;
+    /*
+     * Preserve the old inode with a hard link, then atomically rename the
+     * staged file over the live name. There is never an ENOENT window for
+     * processes opening this pathname during the replacement.
+     */
+    if(had&&(mkparents(saved)||link(live,saved)))return -1;
     if(rename(staged,live))return -1;
     char parent[PATH_MAX];
     if(strlcpy(parent,live,sizeof(parent))>=sizeof(parent))return -1;
