@@ -189,12 +189,12 @@ int main(int argc,char **argv)
     pid_t installer; int status;
     char *const iv[]={"/sbin/pd-update-installer",NULL};
     if(posix_spawn(&installer,iv[0],NULL,NULL,iv,environ)!=0){
-        fprintf(stderr,"pd-update-helper: could not start installer\\n");return 1;
+        fprintf(stderr,"pd-update-helper: could not start installer\n");return 1;
     }
     while(waitpid(installer,&status,0)<0)if(errno!=EINTR)return 1;
     if(!WIFEXITED(status)||WEXITSTATUS(status)!=0){
-        fprintf(stderr,"pd-update-helper: installation failed; see installer diagnostics\\n");return 1;
+        fprintf(stderr,"pd-update-helper: installation failed; see installer diagnostics\n");return 1;
     }
-    printf("Update %s (build %s) installed. Reboot only for kernel or boot-critical changes.\\n",ver,build);
+    printf("Update %s (build %s) installed. Reboot only for kernel or boot-critical changes.\n",ver,build);
     return 0;
 }
