@@ -273,6 +273,24 @@ jobs:
         with:
           name: pd-update-arm64
           path: artifacts/arm64
+      - name: Verify signed update artifacts
+        run: |
+          set -euo pipefail
+          for arch in x86_64 arm64; do
+            if [[ "$arch" == arm64 ]]; then
+              manifest="artifacts/arm64/manifest"
+              signature="artifacts/arm64/manifest.sig"
+            else
+              manifest="artifacts/x86_64/manifest"
+              signature="artifacts/x86_64/manifest.sig"
+            fi
+            test "$(wc -c < "$signature")" -eq 64 || {
+              echo "::error::$arch Ed25519 signature is not 64 bytes"
+              exit 1
+            }
+            openssl pkeyutl -verify -rawin -pubin -inkey keys/pd-update-ed25519.pub \
+              -sigfile "$signature" -in "$manifest"
+          done
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
