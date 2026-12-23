@@ -25,8 +25,8 @@
 #define TRUSTED_KEY "/System/Library/PrivateFrameworks/PDUpdate.framework/Resources/update-ed25519.pub"
 #define MAX_MANIFEST 4096
 #define MAX_ARCHIVE (8ULL * 1024ULL * 1024ULL * 1024ULL)
-#define MAX_OPS 4096
-#define MAX_JOURNAL (4U * 1024U * 1024U)
+#define MAX_OPS 200000
+#define MAX_JOURNAL (64U * 1024U * 1024U)
 #define OBSOLETE STAGING "/System/Library/PDUpdate/obsolete"
 
 static const char *roots[] = { "System", "usr", "bin", "sbin", "etc", "Applications" };
@@ -341,73 +341,63 @@ out:
     free(buf);
     return rc;
 }
-/* rel is e.g. "System" or "Applications/Utilities/Calculator.app" */
-static int swap_entry(const char *rel)
+/*
+ * Directories remain in place. Each leaf is installed with rename(2), so
+ * existing mappings retain the old inode and later opens see the new file.
+ */
+static int install_node(const char *rel, int *count)
 {
     char staged[PATH_MAX], live[PATH_MAX], saved[PATH_MAX];
-    if (snprintf(staged, sizeof(staged), STAGING "/%s", rel) >= (int)sizeof(staged) ||
-        snprintf(live, sizeof(live), "/%s", rel) >= (int)sizeof(live) ||
-        snprintf(saved, sizeof(saved), BACKUP "/%s", rel) >= (int)sizeof(saved)) return -1;
-    if (++g_ops >= MAX_OPS - 1) return -1;
-    int had = exists(live);
-    if (append_journal(had ? 'E' : 'N', rel)) return -1;   /* journal BEFORE touching live */
-    if (mkparents(live)) return -1;
-    if (had && (mkparents(saved) || rename(live, saved))) return -1;
-    if (rename(staged, live)) return -1;
-    return 0;
-}
-static int is_app_bundle(const char *name)
-{
-    size_t n = strlen(name);
-    return n > 4 && !strcmp(name + n - 4, ".app");
-}
-/* Walk implicit parent directories and replace each .app bundle at its original path. */
-static int swap_apps_in_dir(const char *relative, int *count)
-{
-    char directory[PATH_MAX];
-    int length = relative[0]
-        ? snprintf(directory, sizeof(directory), STAGING "/Applications/%s", relative)
-        : snprintf(directory, sizeof(directory), STAGING "/Applications");
-    if (length < 0 || length >= (int)sizeof(directory)) return -1;
+    struct stat st;
+    if (snprintf(staged,sizeof(staged),STAGING "/%s",rel)>=(int)sizeof(staged) ||
+        snprintf(live,sizeof(live),"/%s",rel)>=(int)sizeof(live) ||
+        snprintf(saved,sizeof(saved),BACKUP "/%s",rel)>=(int)sizeof(saved) ||
+        lstat(staged,&st)) return -1;
 
-    struct dirent **list = NULL;
-    int total = scandir(directory, &list, NULL, alphasort);
-    if (total < 0) return errno == ENOENT ? 0 : -1;
-
-    int rc = 0;
-    for (int i = 0; i < total && !rc; i++) {
-        const char *name = list[i]->d_name;
-        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-
-        char rel[PATH_MAX], staged[PATH_MAX];
-        struct stat st;
-        int n = relative[0]
-            ? snprintf(rel, sizeof(rel), "Applications/%s/%s", relative, name)
-            : snprintf(rel, sizeof(rel), "Applications/%s", name);
-        if (n < 0 || n >= (int)sizeof(rel) ||
-            snprintf(staged, sizeof(staged), STAGING "/%s", rel) >= (int)sizeof(staged) ||
-            lstat(staged, &st) || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-            rc = -1;
-            break;
+    if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        struct stat dst;
+        if (lstat(live,&dst)==0) {
+            if (!S_ISDIR(dst.st_mode) || S_ISLNK(dst.st_mode)) return -1;
+        } else {
+            if (errno!=ENOENT || ++g_ops>=MAX_OPS-1 || append_journal('N',rel) ||
+                mkparents(live) || mkdir(live,0700) ||
+                chown(live,st.st_uid,st.st_gid) || chmod(live,st.st_mode&07777))
+                return -1;
         }
-
-        if (is_app_bundle(name)) {
-            if (swap_entry(rel)) rc = -1;
-            else (*count)++;
-        } else if (swap_apps_in_dir(rel + sizeof("Applications/") - 1, count)) {
-            rc = -1;
+        DIR *dir=opendir(staged);
+        if(!dir)return -1;
+        struct dirent *e; int rc=0;
+        while((e=readdir(dir))!=NULL) {
+            if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
+            char child[PATH_MAX];
+            int n=snprintf(child,sizeof(child),"%s/%s",rel,e->d_name);
+            if(n<0||n>=(int)sizeof(child)||!allowed_path(child)||install_node(child,count)){
+                rc=-1;break;
+            }
         }
+        if(closedir(dir))rc=-1;
+        if(!rc)(*count)++;
+        return rc;
     }
 
-    for (int i = 0; i < total; i++) free(list[i]);
-    free(list);
-    return rc;
+    if(++g_ops>=MAX_OPS-1)return -1;
+    int had=exists(live);
+    if(append_journal(had?'E':'N',rel)||mkparents(live))return -1;
+    if(had&&(mkparents(saved)||rename(live,saved)))return -1;
+    if(rename(staged,live))return -1;
+    char parent[PATH_MAX];
+    if(strlcpy(parent,live,sizeof(parent))>=sizeof(parent))return -1;
+    char *slash=strrchr(parent,'/');
+    if(slash&&slash!=parent)*slash=0;else strcpy(parent,"/");
+    if(sync_dir(parent))return -1;
+    (*count)++;
+    return 0;
 }
-static int swap_apps(int *count)
+static int install_tree(const char *root,int *count)
 {
-    int rc = swap_apps_in_dir("", count);
-    (void)sync_dir("/Applications");
-    return rc;
+    char staged[PATH_MAX];
+    if(snprintf(staged,sizeof(staged),STAGING "/%s",root)>=(int)sizeof(staged))return -1;
+    return exists(staged)?install_node(root,count):0;
 }
 /* Payload may list system apps that no longer ship, one "Applications/<name>.app" per line. */
 static int remove_obsolete(int *count)
@@ -435,62 +425,47 @@ static int remove_obsolete(int *count)
 }
 static int apply_update(void)
 {
-    if(exists(JOURNAL)){message("pd-update-installer: recovering interrupted update\n");if(rollback())return -1;}
+    if(exists(JOURNAL)&&rollback())return -1;
     g_ops=0;
-    if(remove_tree(STAGING)||remove_tree(BACKUP))return -1;
-    if(mkdir(STAGING,0700)||mkdir(BACKUP,0700))return -1;
+    if(remove_tree(STAGING)||remove_tree(BACKUP)||mkdir(STAGING,0700)||mkdir(BACKUP,0700))return -1;
     char *const tarv[]={"/usr/bin/tar","-xf",CACHE "/verified.tar","-C",STAGING,NULL};
     if(run("/usr/bin/tar",tarv)!=0)return -1;
     int count=0;
-    /* Read the obsolete list while it is still in STAGING: the System swap below moves it. */
     if(remove_obsolete(&count))return -1;
-    for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++){
-        if(!strcmp(roots[i],"Applications")){ if(swap_apps(&count))return -1; continue; }
-        char staged[PATH_MAX];
-        if(snprintf(staged,sizeof(staged),STAGING "/%s",roots[i])>=(int)sizeof(staged))return -1;
-        if(!exists(staged))continue;
-        if(swap_entry(roots[i]))return -1;
-        (void)sync_dir("/");
-        count++;
-    }
-    if(!count)return -1;
+    for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++)
+        if(install_tree(roots[i],&count))return -1;
+    if(!count||sync_dir("/")||sync_dir(CACHE))return -1;
     if(append_journal('C',"committed"))return -1;
-    if(remove_tree(BACKUP)||remove_tree(STAGING))return -1;
-    if(unlink(JOURNAL))return -1;
+    if(remove_tree(BACKUP)||remove_tree(STAGING)||unlink(JOURNAL))return -1;
     (void)sync_dir(CACHE);
     return 0;
 }
-static void boot_launchd(void)
-{
-    (void)unlink(CACHE "/pending");
-    char *const av[]={"/sbin/launchd",NULL};execv(av[0],av);
-    message("pd-update-installer: cannot start launchd after rollback\n");for(;;)pause();
-}
 int main(void)
 {
-    unsigned char *m=NULL,*s=NULL,digest[32];size_t ml=0,sl=0;uint64_t size=0;char build[128],current[128];
-    /* A stale journal is always rolled back before considering a new update. */
-    if(exists(JOURNAL)&&rollback()){message("pd-update-installer: rollback failed; refusing startup\n");for(;;)pause();}
-    if(read_file(MANIFEST,&m,&ml,MAX_MANIFEST)||read_file(SIGNATURE,&s,&sl,64)){message("pd-update-installer: missing update metadata\n");boot_launchd();}
+    if(geteuid()!=0){message("pd-update-installer: must run as root\\n");return 2;}
+    unsigned char *m=NULL,*s=NULL,digest[32];size_t ml=0,sl=0;uint64_t size=0;
+    char build[128],current[128];
+    if(exists(JOURNAL)&&rollback()){
+        message("pd-update-installer: interrupted transaction recovery failed\\n");return 1;
+    }
+    if(read_file(MANIFEST,&m,&ml,MAX_MANIFEST)||read_file(SIGNATURE,&s,&sl,64)){
+        free(m);free(s);message("pd-update-installer: missing update metadata\\n");return 1;
+    }
     if(!verify_signature(m,ml,s,sl)||parse_manifest(m,ml,digest,&size,build,sizeof(build))){
-        free(m);free(s);message("pd-update-installer: signature or manifest rejected\n");boot_launchd();
+        free(m);free(s);message("pd-update-installer: signature or manifest rejected\\n");return 1;
     }
     free(m);free(s);
-    if(installed_build(current,sizeof(current))!=0){
-        message("pd-update-installer: cannot read installed build identifier\n");boot_launchd();
+    if(installed_build(current,sizeof(current))||!strcmp(build,current)||
+       !verify_archive(digest,size)||decompress_xz()||check_tar_names()){
+        message("pd-update-installer: update validation failed\\n");return 1;
     }
-    if(!strcmp(build,current)){
-        message("pd-update-installer: update build is already installed; skipping\n");boot_launchd();
-    }
-    if(!verify_archive(digest,size)||decompress_xz()||check_tar_names()){message("pd-update-installer: archive verification failed\n");boot_launchd();}
     if(apply_update()){
-        message("pd-update-installer: installation failed; rolling back\n");
-        if(rollback()){message("pd-update-installer: rollback failed; refusing startup\n");for(;;)pause();}
-        (void)unlink(CACHE "/pending");boot_launchd();
+        message("pd-update-installer: installation failed; rolling back\\n");
+        if(rollback()){message("pd-update-installer: rollback failed; manual recovery required\\n");return 1;}
+        (void)unlink(CACHE "/pending");return 1;
     }
-    (void)unlink(CACHE "/pending");
-    (void)unlink(MANIFEST);(void)unlink(SIGNATURE);(void)unlink(ARCHIVE);(void)unlink(CACHE "/verified.tar");
-    message("pd-update-installer: update applied; rebooting\n");
-    char *const rv[]={"/sbin/reboot",NULL};execv(rv[0],rv);
-    message("pd-update-installer: reboot command failed; starting launchd\n");boot_launchd();
+    (void)unlink(CACHE "/pending");(void)unlink(MANIFEST);(void)unlink(SIGNATURE);
+    (void)unlink(ARCHIVE);(void)unlink(CACHE "/verified.tar");(void)sync_dir(CACHE);
+    message("pd-update-installer: update installed; reboot only if required\\n");
+    return 0;
 }
