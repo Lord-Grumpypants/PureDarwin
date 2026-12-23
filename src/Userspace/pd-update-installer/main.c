@@ -277,6 +277,8 @@ static int append_journal(char kind,const char *root)
 }
 static int g_ops;
 
+static int safe_tree_path(const char *p);
+
 /* A journal line is "<K> <relative path>"; K is E (replaced), N (new), D (removed) or C (commit). */
 static int journal_valid(const char *op)
 {
@@ -452,30 +454,30 @@ static int apply_update(void)
 }
 int main(void)
 {
-    if(geteuid()!=0){message("pd-update-installer: must run as root\\n");return 2;}
+    if(geteuid()!=0){message("pd-update-installer: must run as root\n");return 2;}
     unsigned char *m=NULL,*s=NULL,digest[32];size_t ml=0,sl=0;uint64_t size=0;
     char build[128],current[128];
     if(exists(JOURNAL)&&rollback()){
-        message("pd-update-installer: interrupted transaction recovery failed\\n");return 1;
+        message("pd-update-installer: interrupted transaction recovery failed\n");return 1;
     }
     if(read_file(MANIFEST,&m,&ml,MAX_MANIFEST)||read_file(SIGNATURE,&s,&sl,64)){
-        free(m);free(s);message("pd-update-installer: missing update metadata\\n");return 1;
+        free(m);free(s);message("pd-update-installer: missing update metadata\n");return 1;
     }
     if(!verify_signature(m,ml,s,sl)||parse_manifest(m,ml,digest,&size,build,sizeof(build))){
-        free(m);free(s);message("pd-update-installer: signature or manifest rejected\\n");return 1;
+        free(m);free(s);message("pd-update-installer: signature or manifest rejected\n");return 1;
     }
     free(m);free(s);
     if(installed_build(current,sizeof(current))||!strcmp(build,current)||
        !verify_archive(digest,size)||decompress_xz()||check_tar_names()){
-        message("pd-update-installer: update validation failed\\n");return 1;
+        message("pd-update-installer: update validation failed\n");return 1;
     }
     if(apply_update()){
-        message("pd-update-installer: installation failed; rolling back\\n");
-        if(rollback()){message("pd-update-installer: rollback failed; manual recovery required\\n");return 1;}
+        message("pd-update-installer: installation failed; rolling back\n");
+        if(rollback()){message("pd-update-installer: rollback failed; manual recovery required\n");return 1;}
         (void)unlink(CACHE "/pending");return 1;
     }
     (void)unlink(CACHE "/pending");(void)unlink(MANIFEST);(void)unlink(SIGNATURE);
     (void)unlink(ARCHIVE);(void)unlink(CACHE "/verified.tar");(void)sync_dir(CACHE);
-    message("pd-update-installer: update installed; reboot only if required\\n");
+    message("pd-update-installer: update installed; reboot only if required\n");
     return 0;
 }
