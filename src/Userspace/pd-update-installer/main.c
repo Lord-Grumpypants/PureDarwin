@@ -283,8 +283,16 @@ static int journal_valid(const char *op)
     if (!op[0] || op[1] != ' ') return 0;
     if (op[0] == 'C') return 1;
     if (op[0] != 'E' && op[0] != 'N' && op[0] != 'D') return 0;
-    return allowed_path(op + 2) && strcmp(op + 2, "Applications");
+    return safe_tree_path(op + 2) && strcmp(op + 2, "Applications");
 }
+/* Journal paths may include implicit Applications parent directories. */
+static int safe_tree_path(const char *p)
+{
+    if (!p || !*p || p[0]=='/' || strstr(p,"../") || !strcmp(p,"..") ||
+        strstr(p,"/..") || strstr(p,"//")) return 0;
+    return !strncmp(p,"Applications/",13) || allowed_path(p);
+}
+
 /* mkdir -p for the parent directories of an absolute path */
 static int mkparents(const char *path)
 {
@@ -354,6 +362,8 @@ static int install_node(const char *rel, int *count)
         snprintf(saved,sizeof(saved),BACKUP "/%s",rel)>=(int)sizeof(saved) ||
         lstat(staged,&st)) return -1;
 
+    if (!(S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) && !allowed_path(rel)) return -1;
+
     if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
         struct stat dst;
         if (lstat(live,&dst)==0) {
@@ -371,7 +381,7 @@ static int install_node(const char *rel, int *count)
             if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
             char child[PATH_MAX];
             int n=snprintf(child,sizeof(child),"%s/%s",rel,e->d_name);
-            if(n<0||n>=(int)sizeof(child)||!allowed_path(child)||install_node(child,count)){
+            if(n<0||n>=(int)sizeof(child)||!safe_tree_path(child)||install_node(child,count)){
                 rc=-1;break;
             }
         }
