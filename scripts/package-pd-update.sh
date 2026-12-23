@@ -93,6 +93,9 @@ SIZE=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$TMP/upd
   printf 'url=%s\n' "$URL"
 } > "$TMP/manifest"
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$TMP/manifest" -out "$TMP/manifest.sig"
+test "$(wc -c < "$TMP/manifest.sig" | tr -d "[:space:]")" -eq 64 || { echo "Ed25519 signature must be exactly 64 bytes" >&2; exit 1; }
+openssl pkey -in "$KEY" -pubout -out "$TMP/signing-public.pem"
+openssl pkeyutl -verify -rawin -pubin -inkey "$TMP/signing-public.pem" -sigfile "$TMP/manifest.sig" -in "$TMP/manifest"
 if [ "$ARCH" = arm64 ]; then cp "$TMP/update.tar.xz" "$OUT/update-arm64.tar.xz"; else cp "$TMP/update.tar.xz" "$OUT/update.tar.xz"; fi
 cp "$TMP/manifest" "$OUT/manifest"
 cp "$TMP/manifest.sig" "$OUT/manifest.sig"
