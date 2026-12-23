@@ -1,6 +1,6 @@
 PDUPDATE1
-version=26.5
+version=26.5.1
 build=25F74
-sha256=5a920e75a698f51ed6aed3066d73788b4e11a6ba0a8c75bfaad6e2931f56c76e
-size=279617888
-url=https://github.com/Lord-Grumpypants/PureDarwin/releases/download/26.5/update.tar.xz
+sha256=1d4c89b71b0cee13dd8b555217b08a366c885179b9cc4a28cece5dc4321585ef
+size=335520812
+url=https://github.com/Lord-Grumpypants/PureDarwin/releases/download/26.5.1/update.tar.xz
