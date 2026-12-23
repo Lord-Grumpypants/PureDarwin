@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: upstream-main
+          ref: ${{ github.sha }}
           submodules: recursive
       - name: Install image tools
         run: |
@@ -78,7 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: upstream-main
+          ref: ${{ github.sha }}
           submodules: false
       - uses: actions/download-artifact@v4
         with:
@@ -150,6 +150,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           submodules: recursive
       - uses: cachix/install-nix-action@v31
         with:
@@ -190,13 +191,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           submodules: false
       - uses: actions/download-artifact@v4
         with:
           name: puredarwin-arm64-image
           path: ${{ runner.temp }}/image
       - name: Install image tools
-        run: brew install zstd
+        run: sudo apt-get update && sudo apt-get install -y zstd
       - name: Validate inputs
         run: |
           set -euo pipefail
@@ -262,7 +264,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: upstream-main
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: pd-update-x86_64
