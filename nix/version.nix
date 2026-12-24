@@ -7,5 +7,5 @@
 {
   release = "2026.12.1";
   version = "26.5";
-  build = "25F74";
+  build = "25F75";
 }
