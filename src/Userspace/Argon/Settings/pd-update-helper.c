@@ -27,7 +27,7 @@ extern char **environ;
 static int fetch(const char *url, const char *tmp)
 {
     char *const av[]={"/usr/bin/curl","--fail","--location","--proto","=https",
-        "--proto-redir","=https","--max-redirs","5","--silent","--show-error",
+        "--proto-redir","=https","--max-redirs","5","--progress-bar","--show-error",
         "--connect-timeout","15","--max-time","1800","--output",(char *)tmp,(char *)url,NULL};
     pid_t pid; int status;
     if(posix_spawn(&pid,av[0],NULL,NULL,av,environ)!=0)return -1;
@@ -157,6 +157,7 @@ int main(int argc,char **argv)
     if(secure_cache()){fprintf(stderr,"pd-update-helper: update cache is not root-owned\n");return 1;}
     const char *mt=CACHE "/.manifest.download",*st=CACHE "/.manifest.sig.download";
     unlink(mt);unlink(st);
+    fprintf(stderr,"PDUPDATE:stage:2:Checking signed update feed\\n");
     if(fetch(FEED "manifest",mt)||fetch(FEED "manifest.sig",st)||!signature_ok(mt,st)){
         unlink(mt);unlink(st);fprintf(stderr,"pd-update-helper: no valid signed update is available\n");return 1;
     }
@@ -175,7 +176,9 @@ int main(int argc,char **argv)
     }
     const char *at=CACHE "/.update.download";
     unlink(at);
+    fprintf(stderr,"PDUPDATE:stage:10:Downloading update archive\\n");
     if(fetch(url,at)){unlink(mt);unlink(st);unlink(at);fprintf(stderr,"pd-update-helper: update download failed\n");return 1;}
+    fprintf(stderr,"PDUPDATE:stage:45:Download complete; staging verified metadata\\n");
     if(sync_path(mt)||sync_path(st)||sync_path(at)||rename(mt,CACHE "/manifest")||rename(st,CACHE "/manifest.sig")||rename(at,CACHE "/update.tar.xz")||sync_cache()){
         unlink(mt);unlink(st);unlink(at);fprintf(stderr,"pd-update-helper: cannot stage downloaded update\n");return 1;
     }
@@ -186,6 +189,7 @@ int main(int argc,char **argv)
     if(close(fd))failed = 1;
     if(failed || rename(CACHE "/.pending.tmp",CACHE "/pending") || sync_cache())return 1;
     (void)chmod(CACHE,0700);
+    fprintf(stderr,"PDUPDATE:stage:50:Starting transactional installer\\n");
     pid_t installer; int status;
     char *const iv[]={"/sbin/pd-update-installer",NULL};
     if(posix_spawn(&installer,iv[0],NULL,NULL,iv,environ)!=0){
