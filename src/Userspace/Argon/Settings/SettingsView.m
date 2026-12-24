@@ -2697,44 +2697,89 @@ static double pointerSpeedHeld = 0;
     ] at:y];
 }
 
+- (void)runUpdateHelper:(NSString *)mode
+{
+    if (_updateRunning) return;
+    _updateRunning = YES;
+    [_updateStatus release];
+    _updateStatus = [NSLocalizedString(@"Starting update…", @"") copy];
+    [self setNeedsDisplay:YES];
+    [self retain];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        int fds[2] = {-1, -1}, status = -1, spawnError = 0;
+        pid_t pid = -1;
+        posix_spawn_file_actions_t actions;
+        BOOL actionsReady = NO;
+        if (pipe(fds) != 0) spawnError = errno;
+        if (!spawnError) {
+            spawnError = posix_spawn_file_actions_init(&actions);
+            actionsReady = spawnError == 0;
+        }
+        if (!spawnError) spawnError = posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+        if (!spawnError) spawnError = posix_spawn_file_actions_addclose(&actions, fds[0]);
+        if (!spawnError) spawnError = posix_spawn_file_actions_addclose(&actions, fds[1]);
+        char *av[] = { "/usr/libexec/pd-update-helper", (char *)[mode UTF8String], NULL };
+        if (!spawnError) spawnError = posix_spawn(&pid, av[0], &actions, NULL, av, environ);
+        if (actionsReady) posix_spawn_file_actions_destroy(&actions);
+        if (fds[1] >= 0) { close(fds[1]); fds[1] = -1; }
+
+        if (!spawnError) {
+            FILE *stream = fdopen(fds[0], "r");
+            fds[0] = -1;
+            if (stream) {
+                char *line = NULL;
+                size_t capacity = 0;
+                while (getline(&line, &capacity, stream) >= 0) {
+                    char message[512];
+                    int percent = 0;
+                    if (sscanf(line, "PDUPDATE:%*[^:]:%d:%511[^\\n]", &percent, message) == 2) {
+                        NSString *statusText = [[NSString alloc] initWithUTF8String:message];
+                        if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
+                            [_updateStatus release];
+                            _updateStatus = [statusText copy];
+                            [statusText release];
+                            [self setNeedsDisplay:YES];
+                        });
+                    }
+                }
+                free(line);
+                fclose(stream);
+            }
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        if (fds[0] >= 0) close(fds[0]);
+        BOOL ok = !spawnError && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            _updateRunning = NO;
+            [_updateStatus release];
+            _updateStatus = [(ok ? NSLocalizedString(@"Update operation completed.", @"") :
+                NSLocalizedString(@"Update failed. Check the installer diagnostics.", @"")) copy];
+            [self setNeedsDisplay:YES];
+            [self release];
+        });
+    });
+}
+
 - (CGFloat)drawUpdatesAt:(CGFloat)y
 {
-    return [self card:@[
+    NSMutableArray *rows = [NSMutableArray arrayWithObjects:
         [self valueRow:NSLocalizedString(@"Installed version", @"") value:[NSString stringWithFormat:@"%@ %@", PDProductName(), PDSystemVersion()]],
-        [self buttonRow:NSLocalizedString(@"Check for Updates…", @"") note:NSLocalizedString(@"Look for a signed PureDarwin release", @"") action:^{
-            pid_t pid; int status = -1;
-            char *const av[] = { "/usr/libexec/pd-update-helper", "check", NULL };
-            int err = posix_spawn(&pid, av[0], NULL, NULL, av, environ);
-            if (!err) { while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {} }
-            NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-            [alert setMessageText:(!err && WIFEXITED(status) && WEXITSTATUS(status) == 0) ?
-                NSLocalizedString(@"An update is available", @"") :
-                NSLocalizedString(@"No update could be verified", @"")];
-            [alert setInformativeText:(!err && WIFEXITED(status) && WEXITSTATUS(status) == 0) ?
-                NSLocalizedString(@"The signed release was found. Choose Download and Install to stage it.", @"") :
-                NSLocalizedString(@"Check your network connection or the configured update feed.", @"")];
-            [alert runModal];
-        }],
-        [self buttonRow:NSLocalizedString(@"Download and Install", @"") note:NSLocalizedString(@"The update is applied during the next boot", @"") primary:YES action:^{
-            NSAlert *confirm = [[[NSAlert alloc] init] autorelease];
-            [confirm setMessageText:NSLocalizedString(@"Download this update?", @"")];
-            [confirm setInformativeText:NSLocalizedString(@"PureDarwin will verify the signed update and apply it before the next normal startup.", @"")];
-            [confirm addButtonWithTitle:NSLocalizedString(@"Download", @"")];
-            [confirm addButtonWithTitle:NSLocalizedString(@"Cancel", @"")];
-            if ([confirm runModal] != NSAlertFirstButtonReturn) return;
-            pid_t pid; int status = -1;
-            char *const av[] = { "/usr/libexec/pd-update-helper", "install", NULL };
-            int err = posix_spawn(&pid, av[0], NULL, NULL, av, environ);
-            if (!err) { while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {} }
-            NSAlert *alert = [[[NSAlert alloc] init] autorelease];
-            BOOL ok = !err && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-            [alert setMessageText:ok ? NSLocalizedString(@"Update downloaded", @"") : NSLocalizedString(@"Update download failed", @"")];
-            [alert setInformativeText:ok ?
-                NSLocalizedString(@"Restart PureDarwin to apply the update. It will be installed before launchd starts.", @"") :
-                NSLocalizedString(@"The update could not be downloaded or authenticated. Your installed system was not changed.", @"")];
-            [alert runModal];
-        }]
-    ] at:y];
+        nil];
+    if (_updateRunning || _updateStatus)
+        [rows addObject:[self valueRow:NSLocalizedString(@"Update status", @"") value:_updateStatus ?: NSLocalizedString(@"Working…", @"")]];
+    [rows addObject:[self buttonRow:NSLocalizedString(@"Check for Updates…", @"") note:NSLocalizedString(@"Look for a signed PureDarwin release", @"") action:^{
+        [self runUpdateHelper:@"check"];
+    }]];
+    [rows addObject:[self buttonRow:NSLocalizedString(@"Download and Install", @"") note:NSLocalizedString(@"The update is applied during the next boot", @"") primary:YES action:^{
+        NSAlert *confirm = [[[NSAlert alloc] init] autorelease];
+        [confirm setMessageText:NSLocalizedString(@"Download this update?", @"")];
+        [confirm setInformativeText:NSLocalizedString(@"PureDarwin will verify the signed update and apply it before the next normal startup.", @"")];
+        [confirm addButtonWithTitle:NSLocalizedString(@"Download", @"")];
+        [confirm addButtonWithTitle:NSLocalizedString(@"Cancel", @"")];
+        if ([confirm runModal] == NSAlertFirstButtonReturn) [self runUpdateHelper:@"install"];
+    }]];
+    return [self card:rows at:y];
 }
 
 - (CGFloat)drawAboutAt:(CGFloat)y
