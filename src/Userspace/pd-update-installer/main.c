@@ -452,8 +452,19 @@ static int apply_update(void)
     for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++)
         if(install_tree(roots[i],&count))return -1;
     if(!count||sync_dir("/")||sync_dir(CACHE))return -1;
+    /*
+     * The durable C record is the transaction's commit point. Once it has
+     * been written, reporting failure would be misleading: rollback() quite
+     * correctly refuses to undo a committed transaction. Leave the journal
+     * and backups in place if cleanup fails; startup recovery will recognize
+     * the commit record and finish cleanup without reverting installed files.
+     */
     if(append_journal('C',"committed"))return -1;
-    if(remove_tree(BACKUP)||remove_tree(STAGING)||unlink(JOURNAL))return -1;
+    message("PDUPDATE:complete:100:Update committed; cleaning transaction data\n");
+    if(remove_tree(BACKUP)||remove_tree(STAGING)||unlink(JOURNAL)) {
+        message("PDUPDATE:warning:0:Update committed; deferred cleanup will run at next startup\n");
+        return 0;
+    }
     (void)sync_dir(CACHE);
     return 0;
 }
@@ -468,14 +479,21 @@ int main(void)
     if(read_file(MANIFEST,&m,&ml,MAX_MANIFEST)||read_file(SIGNATURE,&s,&sl,64)){
         free(m);free(s);message("pd-update-installer: missing update metadata\n");return 1;
     }
+    message("PDUPDATE:stage:5:Verifying signed update manifest\\n");
     if(!verify_signature(m,ml,s,sl)||parse_manifest(m,ml,digest,&size,build,sizeof(build))){
         free(m);free(s);message("pd-update-installer: signature or manifest rejected\n");return 1;
     }
     free(m);free(s);
+    message("PDUPDATE:stage:15:Verifying archive SHA-256\\n");
     if(installed_build(current,sizeof(current))||!strcmp(build,current)||
-       !verify_archive(digest,size)||decompress_xz()||check_tar_names()){
+       !verify_archive(digest,size)){
+        message("pd-update-installer: update validation failed\\n");return 1;
+    }
+    message("PDUPDATE:stage:30:Decompressing and validating archive\\n");
+    if(decompress_xz()||check_tar_names()){
         message("pd-update-installer: update validation failed\n");return 1;
     }
+    message("PDUPDATE:stage:55:Applying update transaction\\n");
     if(apply_update()){
         message("pd-update-installer: installation failed; rolling back\n");
         if(rollback()){message("pd-update-installer: rollback failed; manual recovery required\n");return 1;}
