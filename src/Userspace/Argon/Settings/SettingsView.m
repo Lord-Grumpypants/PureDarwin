@@ -2717,6 +2717,7 @@ static double pointerSpeedHeld = 0;
             actionsReady = spawnError == 0;
         }
         if (!spawnError) spawnError = posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+        if (!spawnError) spawnError = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
         if (!spawnError) spawnError = posix_spawn_file_actions_addclose(&actions, fds[0]);
         if (!spawnError) spawnError = posix_spawn_file_actions_addclose(&actions, fds[1]);
         char *av[] = { "/usr/libexec/pd-update-helper", (char *)[mode UTF8String], NULL };
@@ -2733,11 +2734,21 @@ static double pointerSpeedHeld = 0;
                 while (getline(&line, &capacity, stream) >= 0) {
                     char message[512];
                     int percent = 0;
-                    if (sscanf(line, "PDUPDATE:%*[^:]:%d:%511[^\\n]", &percent, message) == 2) {
+                    char *event = strstr(line, "PDUPDATE:");
+                    if (event && sscanf(event, "PDUPDATE:%*[^:]:%d:%511[^\\r\\n]", &percent, message) == 2) {
                         NSString *statusText = [[NSString alloc] initWithUTF8String:message];
                         if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
                             [_updateStatus release];
                             _updateStatus = [statusText copy];
+                            [statusText release];
+                            [self setNeedsDisplay:YES];
+                        });
+                    } else if (!event && line[0] && strncmp(line, "###", 3)) {
+                        NSString *statusText = [[NSString alloc] initWithUTF8String:line];
+                        if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
+                            [_updateStatus release];
+                            _updateStatus = [[statusText stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]] copy];
                             [statusText release];
                             [self setNeedsDisplay:YES];
                         });
