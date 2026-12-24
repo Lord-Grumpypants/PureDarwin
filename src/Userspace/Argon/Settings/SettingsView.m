@@ -358,6 +358,7 @@ static NSArray *paneInfo(NSString *pane)
     [_hits release];
     [_drag release];
     [_message release];
+    [_updateStatus release];
     [_daemons release];
     [_kexts release];
     [_bootArgs release];
@@ -2733,9 +2734,8 @@ static double pointerSpeedHeld = 0;
                 size_t capacity = 0;
                 while (getline(&line, &capacity, stream) >= 0) {
                     char message[512];
-                    int percent = 0;
                     char *event = strstr(line, "PDUPDATE:");
-                    if (event && sscanf(event, "PDUPDATE:%*[^:]:%d:%511[^\\r\\n]", &percent, message) == 2) {
+                    if (event && sscanf(event, "PDUPDATE:%*[^:]:%*d:%511[^\\r\\n]", message) == 1) {
                         NSString *statusText = [[NSString alloc] initWithUTF8String:message];
                         if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
                             [_updateStatus release];
