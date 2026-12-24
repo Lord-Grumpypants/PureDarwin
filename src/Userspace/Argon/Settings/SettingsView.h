@@ -18,6 +18,8 @@
     NSMutableArray *_hits;
     id _drag;
     NSString *_message;
+    BOOL _updateRunning;
+    NSString *_updateStatus;
     NSArray *_daemons;
     NSArray *_kexts;
     NSMutableArray *_bootArgs;
