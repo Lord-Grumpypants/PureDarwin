@@ -367,6 +367,7 @@ static NSArray *paneInfo(NSString *pane)
     [_drag release];
     [_message release];
     [_updateStatus release];
+    [_updateProgressIndicator release];
     [_daemons release];
     [_kexts release];
     [_bootArgs release];
@@ -2710,6 +2711,9 @@ static double pointerSpeedHeld = 0;
 {
     if (_updateRunning) return;
     _updateRunning = YES;
+    _updateHasFileProgress = [mode isEqualToString:@"install"];
+    _updateProgress = 0;
+    [_updateProgressIndicator setDoubleValue:0];
     [_updateStatus release];
     _updateStatus = [NSLocalizedString(@"Starting update…", @"") copy];
     [self setNeedsDisplay:YES];
@@ -2744,12 +2748,13 @@ static double pointerSpeedHeld = 0;
                     char message[512], kind[32];
                     int percent = -1;
                     char *event = strstr(line, "PDUPDATE:");
-                    if (event && sscanf(event, "PDUPDATE:%31[^:]:%d:%511[^\\r\\n]", kind, &percent, message) == 3) {
+                    if (event && sscanf(event, "PDUPDATE:%31[^:]:%d:%511[^\r\n]", kind, &percent, message) == 3) {
+                        BOOL progressEvent = !strcmp(kind, "progress");
                         NSString *statusText = [[NSString alloc] initWithUTF8String:message];
                         if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
                             [_updateStatus release];
                             _updateStatus = [statusText copy];
-                            if (!strcmp(kind, "progress") && percent >= 0 && percent <= 100) {
+                            if (progressEvent && percent >= 0 && percent <= 100) {
                                 _updateProgress = percent;
                                 [_updateProgressIndicator setDoubleValue:percent];
                             }
@@ -2792,7 +2797,7 @@ static double pointerSpeedHeld = 0;
         nil];
     if (_updateRunning || _updateStatus)
         [rows addObject:[self valueRow:NSLocalizedString(@"Update status", @"") value:_updateStatus ?: NSLocalizedString(@"Working…", @"")]];
-    if (_updateRunning)
+    if (_updateRunning && _updateHasFileProgress)
         [rows addObject:[self row:28 draw:^(NSRect r) {
             [self drawLabel:NSLocalizedString(@"Files changed", @"") sub:nil
                          in:NSMakeRect(NSMinX(r) + 12, NSMinY(r), 100, NSHeight(r)) code:NO];
@@ -2809,7 +2814,7 @@ static double pointerSpeedHeld = 0;
         if ([confirm runModal] == NSAlertFirstButtonReturn) [self runUpdateHelper:@"install"];
     }]];
     CGFloat result = [self card:rows at:y];
-    if (_updateRunning) {
+    if (_updateRunning && _updateHasFileProgress) {
         CGFloat rowY = y + ROW_MIN * 2;
         [_updateProgressIndicator setFrame:NSMakeRect(PAD + 118, rowY + 8,
             NSWidth([self bounds]) - 2 * PAD - 130, 12)];
@@ -2960,7 +2965,7 @@ static double pointerSpeedHeld = 0;
         trace = getenv("PD_SETTINGS_TRACE") != NULL;
 
     _dirty = dirty;
-    if (![_pane isEqualToString:@"updates"] || !_updateRunning) [_updateProgressIndicator setHidden:YES];
+    if (![_pane isEqualToString:@"updates"] || !_updateRunning || !_updateHasFileProgress) [_updateProgressIndicator setHidden:YES];
     // a banner-only redraw keeps the tiles' click targets, it does not draw them again
     if (!([_pane isEqualToString:@"home"] && [_search length] == 0 && NSMaxY(dirty) <= TB_H + 1 - _scroll + BANNER_H))
         [_hits removeAllObjects];
