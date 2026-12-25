@@ -288,6 +288,7 @@ static int append_journal(char kind,const char *root)
     int ok=write(fd,line,(size_t)n)==n&&fsync(fd)==0;close(fd);return ok?0:-1;
 }
 static int g_ops;
+static uint64_t g_file_total, g_file_done;
 
 static int safe_tree_path(const char *p);
 
@@ -367,6 +368,65 @@ out:
  * Directories remain in place. Each leaf is installed with rename(2), so
  * existing mappings retain the old inode and later opens see the new file.
  */
+static int count_staged_files(const char *path, uint64_t *total)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        if (*total == UINT64_MAX) return -1;
+        ++*total;
+        return 0;
+    }
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    struct dirent *entry;
+    int rc = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        char child[PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int)sizeof(child) ||
+            count_staged_files(child, total) != 0) { rc = -1; break; }
+    }
+    if (closedir(dir) != 0) rc = -1;
+    return rc;
+}
+
+static int count_obsolete_files(uint64_t *total)
+{
+    unsigned char *buf = NULL;
+    size_t len = 0;
+    if (read_file(OBSOLETE, &buf, &len, 65536)) return errno == ENOENT ? 0 : -1;
+    char *save = NULL;
+    for (char *line = strtok_r((char *)buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char live[PATH_MAX];
+        if (snprintf(live, sizeof(live), "/%s", line) >= (int)sizeof(live)) { free(buf); return -1; }
+        if (exists(live)) { if (*total == UINT64_MAX) { free(buf); return -1; } ++*total; }
+    }
+    free(buf);
+    return 0;
+}
+
+static void emit_file_progress(void)
+{
+    unsigned percent = g_file_total ? (unsigned)((g_file_done * 100) / g_file_total) : 100;
+    char line[256];
+    (void)snprintf(line, sizeof(line), "PDUPDATE:progress:%u:Installing files (%llu of %llu)\n",
+                   percent, (unsigned long long)g_file_done, (unsigned long long)g_file_total);
+    message(line);
+}
+
+static int prepare_file_progress(void)
+{
+    g_file_total = g_file_done = 0;
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), STAGING "/%s", roots[i]) >= (int)sizeof(path)) return -1;
+        if (exists(path) && count_staged_files(path, &g_file_total) != 0) return -1;
+    }
+    if (count_obsolete_files(&g_file_total) != 0 || !g_file_total) return -1;
+    emit_file_progress();
+    return 0;
+}
 static int install_node(const char *rel, int *count)
 {
     char staged[PATH_MAX], live[PATH_MAX], saved[PATH_MAX];
@@ -415,6 +475,8 @@ static int install_node(const char *rel, int *count)
     if(slash&&slash!=parent)*slash=0;else strcpy(parent,"/");
     if(sync_dir(parent))return -1;
     (*count)++;
+    if (++g_file_done > g_file_total) return -1;
+    emit_file_progress();
     return 0;
 }
 static int install_tree(const char *root,int *count)
@@ -442,6 +504,8 @@ static int remove_obsolete(int *count)
         if (++g_ops >= MAX_OPS - 1 || append_journal('D', l) ||
             mkparents(saved) || rename(live, saved)) { rc = -1; break; }
         (*count)++;
+        if (++g_file_done > g_file_total) { rc = -1; break; }
+        emit_file_progress();
     }
     free(buf);
     (void)sync_dir("/Applications");
@@ -454,6 +518,7 @@ static int apply_update(void)
     if(remove_tree(STAGING)||remove_tree(BACKUP)||mkdir(STAGING,0700)||mkdir(BACKUP,0700))return -1;
     char *const tarv[]={"/usr/bin/tar","-xf",CACHE "/verified.tar","-C",STAGING,NULL};
     if(run("/usr/bin/tar",tarv)!=0)return -1;
+    if (prepare_file_progress() != 0) return -1;
     int count=0;
     if(remove_obsolete(&count))return -1;
     for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++)
