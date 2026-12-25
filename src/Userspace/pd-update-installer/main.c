@@ -219,9 +219,10 @@ static int allowed_path(const char *p)
 {
     if(!p||!*p||p[0]=='/'||strstr(p,"../")||!strcmp(p,"..")||strstr(p,"/..")||strstr(p,"//"))return 0;
     if(!strncmp(p,"Applications",12)&&(p[12]==0||p[12]=='/')){
-        /* The Applications root is allowed, but ordinary parent directories
-         * are implicit. A path is accepted only once it enters a .app bundle. */
+        /* Permit explicit parent directories, but files must remain inside an .app bundle. */
         if(!p[12]||!p[13])return 1;
+        size_t path_len = strlen(p);
+        if (p[path_len - 1] == '/') return 1;
         const char *component=p+13;
         while(*component){
             const char *slash=strchr(component,'/');
@@ -260,8 +261,19 @@ static int check_tar_names(void)
     while (fgets(line, sizeof(line), fp)) {
         size_t n = strlen(line);
         if (n && line[n - 1] == '\n') line[--n] = 0;
-        if (!n || n >= PATH_MAX || !allowed_path(line)) { ok = 0; break; }
-        if (++count > 200000) { ok = 0; break; }
+        if (!n || n >= PATH_MAX || !allowed_path(line)) {
+            char diagnostic[PATH_MAX + 96];
+            (void)snprintf(diagnostic, sizeof(diagnostic),
+                           "pd-update-installer: rejected archive path: %s\n", line);
+            message(diagnostic);
+            ok = 0;
+            break;
+        }
+        if (++count > 200000) {
+            message("pd-update-installer: archive contains too many entries\n");
+            ok = 0;
+            break;
+        }
     }
     if (ferror(fp)) ok = 0;
     fclose(fp);
@@ -337,7 +349,7 @@ static int rollback(void)
                 snprintf(saved, sizeof(saved), BACKUP "/%s", rel) >= (int)sizeof(saved)) goto out;
             if (ops[i][0] == 'N') {
                 if (remove_tree(live)) goto out;
-            } else if (exists(saved)) {           /* E or D */
+            } else if (exists(saved)) {
                 if (remove_tree(live) || rename(saved, live)) goto out;
             }
         }
@@ -395,11 +407,6 @@ static int install_node(const char *rel, int *count)
     if(++g_ops>=MAX_OPS-1)return -1;
     int had=exists(live);
     if(append_journal(had?'E':'N',rel)||mkparents(live))return -1;
-    /*
-     * Preserve the old inode with a hard link, then atomically rename the
-     * staged file over the live name. There is never an ENOENT window for
-     * processes opening this pathname during the replacement.
-     */
     if(had&&(mkparents(saved)||link(live,saved)))return -1;
     if(rename(staged,live))return -1;
     char parent[PATH_MAX];
@@ -452,13 +459,6 @@ static int apply_update(void)
     for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++)
         if(install_tree(roots[i],&count))return -1;
     if(!count||sync_dir("/")||sync_dir(CACHE))return -1;
-    /*
-     * The durable C record is the transaction's commit point. Once it has
-     * been written, reporting failure would be misleading: rollback() quite
-     * correctly refuses to undo a committed transaction. Leave the journal
-     * and backups in place if cleanup fails; startup recovery will recognize
-     * the commit record and finish cleanup without reverting installed files.
-     */
     if(append_journal('C',"committed"))return -1;
     message("PDUPDATE:complete:100:Update committed; cleaning transaction data\n");
     if(remove_tree(BACKUP)||remove_tree(STAGING)||unlink(JOURNAL)) {
