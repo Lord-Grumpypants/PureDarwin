@@ -1,7 +1,7 @@
 PDUPDATE2
 version=26.5.1
 arch=arm64
-build=25F75
-sha256=66be5e4eb9299133d3496185bd46e04391487d760a2a52463616ed029d9a2435
-size=425227376
+build=25F76
+sha256=83b3898367ae01cdd11abe2427e0c4d1428eadbc6d85cd1b8195d9907cf0f0f6
+size=425245500
 url=https://github.com/Lord-Grumpypants/PureDarwin/releases/download/26.5.1/update-arm64.tar.xz
