@@ -523,7 +523,7 @@ static int apply_update(void)
     if(remove_obsolete(&count))return -1;
     for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++)
         if(install_tree(roots[i],&count))return -1;
-    if(!count||sync_dir("/")||sync_dir(CACHE))return -1;
+    if(!count || g_file_done != g_file_total || sync_dir("/") || sync_dir(CACHE)) return -1;
     if(append_journal('C',"committed"))return -1;
     message("PDUPDATE:complete:100:Update committed; cleaning transaction data\n");
     if(remove_tree(BACKUP)||remove_tree(STAGING)||unlink(JOURNAL)) {
