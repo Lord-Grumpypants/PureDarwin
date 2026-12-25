@@ -337,6 +337,14 @@ static NSArray *paneInfo(NSString *pane)
     _history = [[NSMutableArray alloc] init];
     _search = [[NSMutableString alloc] init];
     _hits = [[NSMutableArray alloc] init];
+    _updateProgressIndicator = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    [_updateProgressIndicator setStyle:NSProgressIndicatorBar];
+    [_updateProgressIndicator setIndeterminate:NO];
+    [_updateProgressIndicator setMinValue:0.0];
+    [_updateProgressIndicator setMaxValue:100.0];
+    [_updateProgressIndicator setControlSize:NSControlSizeSmall];
+    [_updateProgressIndicator setHidden:YES];
+    [self addSubview:_updateProgressIndicator];
     [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(screenChanged:)
                                                  name:NSApplicationDidChangeScreenParametersNotification object:nil];
@@ -2733,13 +2741,18 @@ static double pointerSpeedHeld = 0;
                 char *line = NULL;
                 size_t capacity = 0;
                 while (getline(&line, &capacity, stream) >= 0) {
-                    char message[512];
+                    char message[512], kind[32];
+                    int percent = -1;
                     char *event = strstr(line, "PDUPDATE:");
-                    if (event && sscanf(event, "PDUPDATE:%*[^:]:%*d:%511[^\\r\\n]", message) == 1) {
+                    if (event && sscanf(event, "PDUPDATE:%31[^:]:%d:%511[^\\r\\n]", kind, &percent, message) == 3) {
                         NSString *statusText = [[NSString alloc] initWithUTF8String:message];
                         if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
                             [_updateStatus release];
                             _updateStatus = [statusText copy];
+                            if (!strcmp(kind, "progress") && percent >= 0 && percent <= 100) {
+                                _updateProgress = percent;
+                                [_updateProgressIndicator setDoubleValue:percent];
+                            }
                             [statusText release];
                             [self setNeedsDisplay:YES];
                         });
@@ -2779,6 +2792,11 @@ static double pointerSpeedHeld = 0;
         nil];
     if (_updateRunning || _updateStatus)
         [rows addObject:[self valueRow:NSLocalizedString(@"Update status", @"") value:_updateStatus ?: NSLocalizedString(@"Working…", @"")]];
+    if (_updateRunning)
+        [rows addObject:[self row:28 draw:^(NSRect r) {
+            [self drawLabel:NSLocalizedString(@"Files changed", @"") sub:nil
+                         in:NSMakeRect(NSMinX(r) + 12, NSMinY(r), 100, NSHeight(r)) code:NO];
+        }]];
     [rows addObject:[self buttonRow:NSLocalizedString(@"Check for Updates…", @"") note:NSLocalizedString(@"Look for a signed PureDarwin release", @"") action:^{
         [self runUpdateHelper:@"check"];
     }]];
@@ -2790,7 +2808,17 @@ static double pointerSpeedHeld = 0;
         [confirm addButtonWithTitle:NSLocalizedString(@"Cancel", @"")];
         if ([confirm runModal] == NSAlertFirstButtonReturn) [self runUpdateHelper:@"install"];
     }]];
-    return [self card:rows at:y];
+    CGFloat result = [self card:rows at:y];
+    if (_updateRunning) {
+        CGFloat rowY = y + ROW_MIN * 2;
+        [_updateProgressIndicator setFrame:NSMakeRect(PAD + 118, rowY + 8,
+            NSWidth([self bounds]) - 2 * PAD - 130, 12)];
+        [_updateProgressIndicator setDoubleValue:_updateProgress];
+        [_updateProgressIndicator setHidden:NO];
+    } else {
+        [_updateProgressIndicator setHidden:YES];
+    }
+    return result;
 }
 
 - (CGFloat)drawAboutAt:(CGFloat)y
@@ -2932,6 +2960,7 @@ static double pointerSpeedHeld = 0;
         trace = getenv("PD_SETTINGS_TRACE") != NULL;
 
     _dirty = dirty;
+    if (![_pane isEqualToString:@"updates"] || !_updateRunning) [_updateProgressIndicator setHidden:YES];
     // a banner-only redraw keeps the tiles' click targets, it does not draw them again
     if (!([_pane isEqualToString:@"home"] && [_search length] == 0 && NSMaxY(dirty) <= TB_H + 1 - _scroll + BANNER_H))
         [_hits removeAllObjects];
