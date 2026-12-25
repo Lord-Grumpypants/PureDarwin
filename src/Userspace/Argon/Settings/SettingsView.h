@@ -21,6 +21,7 @@
     BOOL _updateRunning;
     NSString *_updateStatus;
     double _updateProgress;
+    BOOL _updateHasFileProgress;
     NSProgressIndicator *_updateProgressIndicator;
     NSArray *_daemons;
     NSArray *_kexts;
