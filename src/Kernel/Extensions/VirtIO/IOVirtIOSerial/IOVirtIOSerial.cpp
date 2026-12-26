@@ -53,10 +53,16 @@ static int gCdevMajor = -1;
 bool IOVirtIOSerial::init(OSDictionary *properties)
 {
     if (!super::init(properties)) return false;
-    fPCI = 0; fCtrlRx = fCtrlTx = fPortRx = fPortTx = 0;
+    fPCI = 0; fCtrlRx = fCtrlTx = 0;
     fWorkLoop = 0; fTimer = 0; fRingLock = fTxLock = 0;
-    fRxHead = fRxTail = 0; fPortId = 0; fCtrlRxDesc = fPortRxDesc = 0;
-    fChannelNamed = fHostOpen = fUserOpen = fPortRxPosted = fOnline = false;
+    fRxHead = fRxTail = 0; fPortId = 0; fCtrlRxDesc = 0; fMaxPorts = 0;
+    fChannelNamed = fHostOpen = fUserOpen = fOnline = false;
+    for (unsigned i = 0; i < kMaxPorts; i++) {
+        fPortRx[i] = fPortTx[i] = 0;
+        fPortAdded[i] = fPortRxPosted[i] = false;
+        bzero(&fPortRxQ[i], sizeof(VirtQueue));
+        bzero(&fPortTxQ[i], sizeof(VirtQueue));
+    }
     fMajor = -1; fDevNode = 0;
     bzero(&fCtrlRxQ, sizeof(fCtrlRxQ)); bzero(&fCtrlTxQ, sizeof(fCtrlTxQ));
     bzero(&fPortRxQ, sizeof(fPortRxQ)); bzero(&fPortTxQ, sizeof(fPortTxQ));
@@ -91,36 +97,73 @@ bool IOVirtIOSerial::start(IOService *provider)
         IOLog("IOVirtIOSerial: VirtIO console multiport negotiation failed\n");
         return false;
     }
-    if (!fTransport.initQueue(&fCtrlRxQ, 0, 16) ||
-        !fTransport.initQueue(&fCtrlTxQ, 1, 16) ||
-        !fTransport.initQueue(&fPortRxQ, 2, 16) ||
-        !fTransport.initQueue(&fPortTxQ, 3, 16)) {
-        IOLog("IOVirtIOSerial: failed to initialize console queues\n");
+
+    // virtio-console config: cols(0), rows(2), max_nr_ports(4), emerg_wr(8).
+    volatile uint8_t *cfg = fTransport.deviceConfig();
+    if (!cfg) {
+        IOLog("IOVirtIOSerial: missing device configuration space\n");
         return false;
+    }
+    OSSynchronizeIO();
+    fMaxPorts = *(volatile uint32_t *)(cfg + 4);
+    if (fMaxPorts == 0 || fMaxPorts > kMaxPorts) {
+        IOLog("IOVirtIOSerial: invalid max_nr_ports=%u (supported 1..%u)\n",
+              fMaxPorts, kMaxPorts);
+        return false;
+    }
+
+    // Linux ordering: port 0 = queues 0/1; control = 2/3;
+    // port N >= 1 = queues 2*N+2 / 2*N+3.
+    if (!fTransport.initQueue(&fPortRxQ[0], 0, 16) ||
+        !fTransport.initQueue(&fPortTxQ[0], 1, 16) ||
+        !fTransport.initQueue(&fCtrlRxQ, 2, 16) ||
+        !fTransport.initQueue(&fCtrlTxQ, 3, 16)) {
+        IOLog("IOVirtIOSerial: failed to initialize port 0/control queues\n");
+        return false;
+    }
+    for (uint32_t i = 1; i < fMaxPorts; i++) {
+        if (!fTransport.initQueue(&fPortRxQ[i], (uint16_t)(2 * i + 2), 16) ||
+            !fTransport.initQueue(&fPortTxQ[i], (uint16_t)(2 * i + 3), 16)) {
+            IOLog("IOVirtIOSerial: failed to initialize queues for port %u\n", i);
+            return false;
+        }
     }
     fTransport.enableFreeList(&fCtrlRxQ);
     fTransport.enableFreeList(&fCtrlTxQ);
-    fTransport.enableFreeList(&fPortRxQ);
-    fTransport.enableFreeList(&fPortTxQ);
+    for (uint32_t i = 0; i < fMaxPorts; i++) {
+        fTransport.enableFreeList(&fPortRxQ[i]);
+        fTransport.enableFreeList(&fPortTxQ[i]);
+    }
 
     fCtrlRx = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         kIODirectionInOut | kIOMemoryPhysicallyContiguous, kControlSize, 0xffffffffULL);
     fCtrlTx = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         kIODirectionInOut | kIOMemoryPhysicallyContiguous, kControlSize, 0xffffffffULL);
-    fPortRx = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBufferSize, 0xffffffffULL);
-    fPortTx = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBufferSize, 0xffffffffULL);
     fRingLock = IOLockAlloc(); fTxLock = IOLockAlloc();
-    if (!fCtrlRx || !fCtrlTx || !fPortRx || !fPortTx || !fRingLock || !fTxLock)
-        return false;
+    if (!fCtrlRx || !fCtrlTx || !fRingLock || !fTxLock) return false;
     bzero(fCtrlRx->getBytesNoCopy(), kControlSize);
     bzero(fCtrlTx->getBytesNoCopy(), kControlSize);
-    bzero(fPortRx->getBytesNoCopy(), kBufferSize);
-    bzero(fPortTx->getBytesNoCopy(), kBufferSize);
+
+    for (uint32_t i = 0; i < fMaxPorts; i++) {
+        fPortRx[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBufferSize, 0xffffffffULL);
+        fPortTx[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous, kBufferSize, 0xffffffffULL);
+        if (!fPortRx[i] || !fPortTx[i]) {
+            IOLog("IOVirtIOSerial: failed to allocate buffers for port %u\n", i);
+            return false;
+        }
+        bzero(fPortRx[i]->getBytesNoCopy(), kBufferSize);
+        bzero(fPortTx[i]->getBytesNoCopy(), kBufferSize);
+    }
 
     if (!postControlRx()) return false;
     fTransport.setDriverOk();
+    // DEVICE_READY uses the reserved BAD_ID value, not a real port ID.
+    if (!sendControl(0xffffffffU, kConsoleDeviceReady, 1)) {
+        IOLog("IOVirtIOSerial: failed to announce DEVICE_READY\n");
+        return false;
+    }
     fTransport.notify(&fCtrlRxQ);
 
     fWorkLoop = getWorkLoop();
@@ -144,23 +187,23 @@ bool IOVirtIOSerial::postControlRx()
     return true;
 }
 
-bool IOVirtIOSerial::postPortRx()
+bool IOVirtIOSerial::postPortRx(uint16_t portId)
 {
-    VirtIOChainEntry e = { fPortRx->getPhysicalAddress(), kBufferSize, true, false };
-    int id = fTransport.addDescChainFree(&fPortRxQ, &e, 1);
+    if (portId >= fMaxPorts || fPortRxPosted[portId]) return false;
+    VirtIOChainEntry e = { fPortRx[portId]->getPhysicalAddress(), kBufferSize, true, false };
+    int id = fTransport.addDescChainFree(&fPortRxQ[portId], &e, 1);
     if (id < 0) return false;
-    fPortRxDesc = (uint16_t)id;
-    fPortRxPosted = true;
-    fTransport.notify(&fPortRxQ);
+    fPortRxPosted[portId] = true;
+    fTransport.notify(&fPortRxQ[portId]);
     return true;
 }
 
-bool IOVirtIOSerial::sendControl(uint16_t event, uint16_t value)
+bool IOVirtIOSerial::sendControl(uint32_t portId, uint16_t event, uint16_t value)
 {
     if (!fOnline) return false;
     IOLockLock(fTxLock);
     ConsoleControl *msg = (ConsoleControl *)fCtrlTx->getBytesNoCopy();
-    msg->id = fPortId; msg->event = event; msg->value = value;
+    msg->id = portId; msg->event = event; msg->value = value;
     VirtIOChainEntry e = { fCtrlTx->getPhysicalAddress(), sizeof(*msg), false, false };
     int head = fTransport.addDescChainFree(&fCtrlTxQ, &e, 1);
     bool ok = head >= 0;
@@ -175,20 +218,21 @@ bool IOVirtIOSerial::sendControl(uint16_t event, uint16_t value)
     return ok;
 }
 
-bool IOVirtIOSerial::sendPortData(const void *bytes, size_t length)
+bool IOVirtIOSerial::sendPortData(uint16_t portId, const void *bytes, size_t length)
 {
-    if (!fOnline || !fChannelNamed || length == 0 || length > kBufferSize)
+    if (!fOnline || !fChannelNamed || portId >= fMaxPorts ||
+        !fPortAdded[portId] || length == 0 || length > kBufferSize)
         return false;
     IOLockLock(fTxLock);
-    bcopy(bytes, fPortTx->getBytesNoCopy(), length);
-    VirtIOChainEntry e = { fPortTx->getPhysicalAddress(), (uint32_t)length, false, false };
-    int head = fTransport.addDescChainFree(&fPortTxQ, &e, 1);
+    bcopy(bytes, fPortTx[portId]->getBytesNoCopy(), length);
+    VirtIOChainEntry e = { fPortTx[portId]->getPhysicalAddress(), (uint32_t)length, false, false };
+    int head = fTransport.addDescChainFree(&fPortTxQ[portId], &e, 1);
     bool ok = head >= 0;
     if (ok) {
-        fTransport.notify(&fPortTxQ);
+        fTransport.notify(&fPortTxQ[portId]);
         uint16_t completed = 0;
-        ok = fTransport.pollForCompletion(&fPortTxQ, 1000, 0, &completed);
-        if (ok) fTransport.freeDescChain(&fPortTxQ, completed);
+        ok = fTransport.pollForCompletion(&fPortTxQ[portId], 1000, 0, &completed);
+        if (ok) fTransport.freeDescChain(&fPortTxQ[portId], completed);
         else fOnline = false;
     }
     IOLockUnlock(fTxLock);
@@ -211,33 +255,62 @@ void IOVirtIOSerial::appendReceived(const uint8_t *bytes, size_t length)
 
 void IOVirtIOSerial::pollControl()
 {
-    uint32_t length = 0; uint16_t id = 0;
-    while (fTransport.pollForCompletion(&fCtrlRxQ, 0, &length, &id)) {
+    uint32_t length = 0; uint16_t descId = 0;
+    while (fTransport.pollForCompletion(&fCtrlRxQ, 0, &length, &descId)) {
         if (length >= sizeof(ConsoleControl)) {
             const uint8_t *raw = (const uint8_t *)fCtrlRx->getBytesNoCopy();
             const ConsoleControl *msg = (const ConsoleControl *)raw;
-            if (msg->event == kConsolePortName && msg->id < 16 &&
-                length > sizeof(ConsoleControl)) {
+            const uint32_t portId = msg->id;
+            const uint16_t event = msg->event;
+            const uint16_t value = msg->value;
+
+            if (event == kConsolePortAdd) {
+                if (portId < fMaxPorts) {
+                    if (!fPortAdded[portId]) {
+                        fPortAdded[portId] = true;
+                        if (postPortRx((uint16_t)portId)) {
+                            IOLog("IOVirtIOSerial: added port id=%u\n", portId);
+                            sendControl(portId, kConsolePortReady, 1);
+                        } else {
+                            fPortAdded[portId] = false;
+                            sendControl(portId, kConsolePortReady, 0);
+                        }
+                    } else {
+                        sendControl(portId, kConsolePortReady, 1);
+                    }
+                } else {
+                    IOLog("IOVirtIOSerial: out-of-range PORT_ADD id=%u max=%u\n", portId, fMaxPorts);
+                    sendControl(portId, kConsolePortReady, 0);
+                }
+            } else if (event == kConsolePortName && portId < fMaxPorts &&
+                       length > sizeof(ConsoleControl) && fPortAdded[portId]) {
                 const char *name = (const char *)(raw + sizeof(ConsoleControl));
                 size_t n = length - sizeof(ConsoleControl);
-                if (n >= sizeof("com.redhat.spice.0") - 1 &&
-                    !strncmp(name, "com.redhat.spice.0", sizeof("com.redhat.spice.0") - 1)) {
-                    fPortId = (uint16_t)msg->id;
+                const size_t wanted = sizeof("com.redhat.spice.0") - 1;
+                if (n >= wanted && !strncmp(name, "com.redhat.spice.0", wanted) &&
+                    (n == wanted || name[wanted] == '\0')) {
+                    fPortId = (uint16_t)portId;
                     fChannelNamed = true;
                     IOLog("IOVirtIOSerial: found SPICE port id=%u\n", fPortId);
-                    sendControl(kConsolePortReady, 1);
-                    if (!fPortRxPosted) postPortRx();
                     registerDeviceNode();
+                } else {
+                    IOLog("IOVirtIOSerial: port %u name=%.*s\n", portId,
+                          (int)MIN(n, (size_t)64), name);
                 }
-            } else if (msg->event == kConsolePortOpen && msg->id == fPortId) {
-                fHostOpen = msg->value != 0;
+            } else if (event == kConsolePortOpen && portId == fPortId && fChannelNamed) {
+                fHostOpen = value != 0;
                 IOLog("IOVirtIOSerial: SPICE port %s\n", fHostOpen ? "opened" : "closed");
-            } else if (msg->event == kConsolePortRemove && msg->id == fPortId) {
-                fHostOpen = false; fChannelNamed = false;
-                unregisterDeviceNode();
+            } else if (event == kConsolePortRemove && portId < fMaxPorts) {
+                if (portId == fPortId) {
+                    fHostOpen = false; fChannelNamed = false;
+                    unregisterDeviceNode();
+                    IOLog("IOVirtIOSerial: SPICE port removed\n");
+                }
+                fPortAdded[portId] = false;
+                fPortRxPosted[portId] = false;
             }
         }
-        fTransport.freeDescChain(&fCtrlRxQ, id);
+        fTransport.freeDescChain(&fCtrlRxQ, descId);
         if (!postControlRx()) { fOnline = false; return; }
         fTransport.notify(&fCtrlRxQ);
     }
@@ -245,27 +318,28 @@ void IOVirtIOSerial::pollControl()
 
 void IOVirtIOSerial::pollPort()
 {
-    if (!fPortRxPosted) return;
-    uint32_t length = 0; uint16_t id = 0;
-    while (fTransport.pollForCompletion(&fPortRxQ, 0, &length, &id)) {
+    if (!fChannelNamed || fPortId >= fMaxPorts || !fPortRxPosted[fPortId]) return;
+    const uint16_t portId = fPortId;
+    uint32_t length = 0; uint16_t descId = 0;
+    while (fTransport.pollForCompletion(&fPortRxQ[portId], 0, &length, &descId)) {
         if (length && length <= kBufferSize)
-            appendReceived((const uint8_t *)fPortRx->getBytesNoCopy(), length);
-        fTransport.freeDescChain(&fPortRxQ, id);
-        fPortRxPosted = false;
-        if (!postPortRx()) { fOnline = false; return; }
+            appendReceived((const uint8_t *)fPortRx[portId]->getBytesNoCopy(), length);
+        fTransport.freeDescChain(&fPortRxQ[portId], descId);
+        fPortRxPosted[portId] = false;
+        if (!postPortRx(portId)) { fOnline = false; return; }
     }
 }
 
 void IOVirtIOSerial::openPort()
 {
     fUserOpen = true;
-    if (fChannelNamed) sendControl(kConsolePortOpen, 1);
+    if (fChannelNamed) sendControl(fPortId, kConsolePortOpen, 1);
 }
 
 void IOVirtIOSerial::closePort()
 {
     fUserOpen = false;
-    if (fChannelNamed) sendControl(kConsolePortOpen, 0);
+    if (fChannelNamed) sendControl(fPortId, kConsolePortOpen, 0);
 }
 
 bool IOVirtIOSerial::hasReceivedData()
@@ -354,7 +428,7 @@ int IOVirtIOSerial::writeData(struct uio *uio)
         size_t n = MIN((size_t)uio_resid(uio), (size_t)kBufferSize);
         int error = uiomove(reinterpret_cast<const char *>(buffer), (int)n, uio);
         if (error) return error;
-        if (!sendPortData(buffer, n)) return EIO;
+        if (!sendPortData(fPortId, buffer, n)) return EIO;
     }
     return 0;
 }
@@ -397,10 +471,13 @@ void IOVirtIOSerial::free()
 {
     if (fCtrlRx) { fCtrlRx->release(); fCtrlRx = 0; }
     if (fCtrlTx) { fCtrlTx->release(); fCtrlTx = 0; }
-    if (fPortRx) { fPortRx->release(); fPortRx = 0; }
-    if (fPortTx) { fPortTx->release(); fPortTx = 0; }
+    for (unsigned i = 0; i < kMaxPorts; i++) {
+        if (fPortRx[i]) { fPortRx[i]->release(); fPortRx[i] = 0; }
+        if (fPortTx[i]) { fPortTx[i]->release(); fPortTx[i] = 0; }
+        fTransport.freeQueue(&fPortRxQ[i]);
+        fTransport.freeQueue(&fPortTxQ[i]);
+    }
     fTransport.freeQueue(&fCtrlRxQ); fTransport.freeQueue(&fCtrlTxQ);
-    fTransport.freeQueue(&fPortRxQ); fTransport.freeQueue(&fPortTxQ);
     fTransport.detach();
     if (fTimer) { fTimer->release(); fTimer = 0; }
     if (fRingLock) { IOLockFree(fRingLock); fRingLock = 0; }
