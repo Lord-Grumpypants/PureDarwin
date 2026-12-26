@@ -5,6 +5,7 @@
  */
 #include "IOVirtIOSerial.h"
 #include <IOKit/IOLib.h>
+#include <libkern/OSByteOrder.h>
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <sys/errno.h>
@@ -104,7 +105,7 @@ bool IOVirtIOSerial::start(IOService *provider)
         return false;
     }
     OSSynchronizeIO();
-    fMaxPorts = *(volatile uint32_t *)(cfg + 4);
+    fMaxPorts = OSSwapLittleToHostInt32(*(volatile uint32_t *)(cfg + 4));
     if (fMaxPorts == 0 || fMaxPorts > kMaxPorts) {
         IOLog("IOVirtIOSerial: invalid max_nr_ports=%u (supported 1..%u)\n",
               fMaxPorts, kMaxPorts);
@@ -207,7 +208,9 @@ bool IOVirtIOSerial::sendControl(uint32_t portId, uint16_t event, uint16_t value
     if (!fOnline) return false;
     IOLockLock(fTxLock);
     ConsoleControl *msg = (ConsoleControl *)fCtrlTx->getBytesNoCopy();
-    msg->id = portId; msg->event = event; msg->value = value;
+    msg->id = OSSwapHostToLittleInt32(portId);
+    msg->event = OSSwapHostToLittleInt16(event);
+    msg->value = OSSwapHostToLittleInt16(value);
     VirtIOChainEntry e = { fCtrlTx->getPhysicalAddress(), sizeof(*msg), false, false };
     int head = fTransport.addDescChainFree(&fCtrlTxQ, &e, 1);
     bool ok = head >= 0;
@@ -264,9 +267,9 @@ void IOVirtIOSerial::pollControl()
         if (length >= sizeof(ConsoleControl)) {
             const uint8_t *raw = (const uint8_t *)fCtrlRx->getBytesNoCopy();
             const ConsoleControl *msg = (const ConsoleControl *)raw;
-            const uint32_t portId = msg->id;
-            const uint16_t event = msg->event;
-            const uint16_t value = msg->value;
+            const uint32_t portId = OSSwapLittleToHostInt32(msg->id);
+            const uint16_t event = OSSwapLittleToHostInt16(msg->event);
+            const uint16_t value = OSSwapLittleToHostInt16(msg->value);
 
             if (event == kConsolePortAdd) {
                 if (portId < fMaxPorts) {
