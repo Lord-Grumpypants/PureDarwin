@@ -338,7 +338,7 @@ static NSArray *paneInfo(NSString *pane)
     _search = [[NSMutableString alloc] init];
     _hits = [[NSMutableArray alloc] init];
     _updateProgressIndicator = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
-    [_updateProgressIndicator setStyle:NSProgressIndicatorBar];
+    [_updateProgressIndicator setStyle:NSProgressIndicatorBarStyle];
     [_updateProgressIndicator setIndeterminate:NO];
     [_updateProgressIndicator setMinValue:0.0];
     [_updateProgressIndicator setMaxValue:100.0];
