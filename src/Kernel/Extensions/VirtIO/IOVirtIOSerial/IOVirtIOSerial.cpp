@@ -65,7 +65,6 @@ bool IOVirtIOSerial::init(OSDictionary *properties)
     }
     fMajor = -1; fDevNode = 0;
     bzero(&fCtrlRxQ, sizeof(fCtrlRxQ)); bzero(&fCtrlTxQ, sizeof(fCtrlTxQ));
-    bzero(&fPortRxQ, sizeof(fPortRxQ)); bzero(&fPortTxQ, sizeof(fPortTxQ));
     bzero(fRxRing, sizeof(fRxRing));
     bzero(&fSelInfo, sizeof(fSelInfo));
     return true;
@@ -159,6 +158,9 @@ bool IOVirtIOSerial::start(IOService *provider)
 
     if (!postControlRx()) return false;
     fTransport.setDriverOk();
+    // Make the control receive buffer visible before telling the host that
+    // the guest is ready to receive PORT_ADD and other control messages.
+    fTransport.notify(&fCtrlRxQ);
     // sendControl() requires the transport to be marked online. The workloop
     // is installed below, before any control packets can be consumed.
     fOnline = true;
@@ -167,7 +169,6 @@ bool IOVirtIOSerial::start(IOService *provider)
         IOLog("IOVirtIOSerial: failed to announce DEVICE_READY\n");
         return false;
     }
-    fTransport.notify(&fCtrlRxQ);
 
     fWorkLoop = getWorkLoop();
     if (!fWorkLoop) return false;
