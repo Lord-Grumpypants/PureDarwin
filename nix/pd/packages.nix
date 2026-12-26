@@ -1591,6 +1591,7 @@ in
   };
   settings = callPackage ../pkgs/apps/settings.nix {
     librsvg = pkgs.librsvg;
+    openssl = self.openssl;
     src = ../../src/Userspace/Argon/Settings;
     appleSdk = pkgs.appleSdk;
   };
@@ -3195,7 +3196,7 @@ in
   userland = (self.mkPureDarwin {
               pname = "puredarwin-userland";
               src = self.userlandSource;
-              buildTargets = [ "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "ntpd" "ntpq" "sntp" "netstat" "ifconfig" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "hfs_util" "msdos_util" "apfs_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "drmprobe" "lsof" "lspci" "ip" "sh" "gpt" "sandbox-exec" ]
+              buildTargets = [ "pd-update-installer" "sw_vers" "doubleagentd" "ps" "killall" "pkill" "mkfile" "sync" "sysctl" "vm_stat" "hostinfo" "dmesg" "purge" "cpuctl" "mean" "reboot" "halt" "poweroff" "shutdown" "netsetup" "wslinit" "ping" "ntpd" "ntpq" "sntp" "netstat" "ifconfig" "wifiutil" "startx" "mousemon" "mount" "umount" "ext4tool" "ext4_util" "hfs_util" "msdos_util" "apfs_util" "mdnsd" "pdpowerd" "pd-dmesg-save" "pdkext" "drmprobe" "lsof" "lspci" "ip" "sh" "gpt" "sandbox-exec" "spice-vdagent" ]
                 # shell_cmds (+ tsort/uuencode/uudecode)
                 ++ [ "basename" "chown" "dirname" "echo" "false" "getopt" "hostname" "jot" "kill" "logname" "mktemp" "nice" "nohup" "passwd" "printenv" "pwd" "renice" "seq" "shlock" "sleep" "tee" "test_cmd" "true" "tsort" "uname" "yes" "uuencode" "uudecode" ]
                 # text_cmds
@@ -3212,6 +3213,7 @@ in
               installUserland = true;
               installKernel = false;
               prebuiltLibSystem = self.libSystem;
+              extraCmakeFlags = [ "-DPUREDARWIN_COREFOUNDATION_PREFIX=${self.corefoundation}" "-DPD_OPENSSL_PREFIX=${self.openssl}" "-DPD_XZ_PREFIX=${self.xz}" ];
               xorgDriverIncludes = [
                 "${self.xorg}/usr/include/xorg"
                 "${self.xorg}/usr/include"

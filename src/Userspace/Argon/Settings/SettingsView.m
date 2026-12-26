@@ -14,6 +14,10 @@
 #import "PDDesktopPicture.h"
 #include "pdaccounts_client.h"
 #include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
 #include <math.h>
 #include <pwd.h>
 #include <string.h>
@@ -292,6 +296,7 @@ static NSArray *sections(void)
                            @[ @"power", NSLocalizedString(@"Power", @""), NSLocalizedString(@"Battery and sleep", @""), @"pref-power" ],
                            @[ @"input", NSLocalizedString(@"Mouse & Keyboard", @""), NSLocalizedString(@"Pointer and keys", @""), @"pref-mouse" ] ] ],
         @[ NSLocalizedString(@"Region", @""), @[ @[ @"clock", NSLocalizedString(@"Date & Time", @""), NSLocalizedString(@"Clock and time zone", @""), @"pref-locale" ],
+                         @[ @"updates", NSLocalizedString(@"Software Update", @""), NSLocalizedString(@"PureDarwin updates", @""), @"pref-software" ],
                          @[ @"about", NSLocalizedString(@"About", @""), NSLocalizedString(@"Darwin and xnu", @""), @"settings" ] ] ],
     ];
 }
@@ -332,6 +337,14 @@ static NSArray *paneInfo(NSString *pane)
     _history = [[NSMutableArray alloc] init];
     _search = [[NSMutableString alloc] init];
     _hits = [[NSMutableArray alloc] init];
+    _updateProgressIndicator = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    [_updateProgressIndicator setStyle:NSProgressIndicatorBarStyle];
+    [_updateProgressIndicator setIndeterminate:NO];
+    [_updateProgressIndicator setMinValue:0.0];
+    [_updateProgressIndicator setMaxValue:100.0];
+    [_updateProgressIndicator setControlSize:NSControlSizeSmall];
+    [_updateProgressIndicator setHidden:YES];
+    [self addSubview:_updateProgressIndicator];
     [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(screenChanged:)
                                                  name:NSApplicationDidChangeScreenParametersNotification object:nil];
@@ -353,6 +366,8 @@ static NSArray *paneInfo(NSString *pane)
     [_hits release];
     [_drag release];
     [_message release];
+    [_updateStatus release];
+    [_updateProgressIndicator release];
     [_daemons release];
     [_kexts release];
     [_bootArgs release];
@@ -2692,6 +2707,125 @@ static double pointerSpeedHeld = 0;
     ] at:y];
 }
 
+- (void)runUpdateHelper:(NSString *)mode
+{
+    if (_updateRunning) return;
+    _updateRunning = YES;
+    _updateHasFileProgress = [mode isEqualToString:@"install"];
+    _updateProgress = 0;
+    [_updateProgressIndicator setDoubleValue:0];
+    [_updateStatus release];
+    _updateStatus = [NSLocalizedString(@"Starting update…", @"") copy];
+    [self setNeedsDisplay:YES];
+    [self retain];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        int fds[2] = {-1, -1}, status = -1, spawnError = 0;
+        pid_t pid = -1;
+        posix_spawn_file_actions_t actions;
+        BOOL actionsReady = NO;
+        if (pipe(fds) != 0) spawnError = errno;
+        if (!spawnError) {
+            spawnError = posix_spawn_file_actions_init(&actions);
+            actionsReady = spawnError == 0;
+        }
+        if (!spawnError) spawnError = posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+        if (!spawnError) spawnError = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+        if (!spawnError) spawnError = posix_spawn_file_actions_addclose(&actions, fds[0]);
+        if (!spawnError) spawnError = posix_spawn_file_actions_addclose(&actions, fds[1]);
+        char *av[] = { "/usr/libexec/pd-update-helper", (char *)[mode UTF8String], NULL };
+        if (!spawnError) spawnError = posix_spawn(&pid, av[0], &actions, NULL, av, environ);
+        if (actionsReady) posix_spawn_file_actions_destroy(&actions);
+        if (fds[1] >= 0) { close(fds[1]); fds[1] = -1; }
+
+        if (!spawnError) {
+            FILE *stream = fdopen(fds[0], "r");
+            fds[0] = -1;
+            if (stream) {
+                char *line = NULL;
+                size_t capacity = 0;
+                while (getline(&line, &capacity, stream) >= 0) {
+                    char message[512], kind[32];
+                    int percent = -1;
+                    char *event = strstr(line, "PDUPDATE:");
+                    if (event && sscanf(event, "PDUPDATE:%31[^:]:%d:%511[^\r\n]", kind, &percent, message) == 3) {
+                        BOOL progressEvent = !strcmp(kind, "progress");
+                        NSString *statusText = [[NSString alloc] initWithUTF8String:message];
+                        if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
+                            [_updateStatus release];
+                            _updateStatus = [statusText copy];
+                            if (progressEvent && percent >= 0 && percent <= 100) {
+                                _updateProgress = percent;
+                                [_updateProgressIndicator setDoubleValue:percent];
+                            }
+                            [statusText release];
+                            [self setNeedsDisplay:YES];
+                        });
+                    } else if (!event && line[0] && strncmp(line, "###", 3)) {
+                        NSString *statusText = [[NSString alloc] initWithUTF8String:line];
+                        if (statusText) dispatch_async(dispatch_get_main_queue(), ^{
+                            [_updateStatus release];
+                            _updateStatus = [[statusText stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]] copy];
+                            [statusText release];
+                            [self setNeedsDisplay:YES];
+                        });
+                    }
+                }
+                free(line);
+                fclose(stream);
+            }
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        if (fds[0] >= 0) close(fds[0]);
+        BOOL ok = !spawnError && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            _updateRunning = NO;
+            [_updateStatus release];
+            _updateStatus = [(ok ? NSLocalizedString(@"Update operation completed.", @"") :
+                NSLocalizedString(@"Update failed. Check the installer diagnostics.", @"")) copy];
+            [self setNeedsDisplay:YES];
+            [self release];
+        });
+    });
+}
+
+- (CGFloat)drawUpdatesAt:(CGFloat)y
+{
+    NSMutableArray *rows = [NSMutableArray arrayWithObjects:
+        [self valueRow:NSLocalizedString(@"Installed version", @"") value:[NSString stringWithFormat:@"%@ %@", PDProductName(), PDSystemVersion()]],
+        nil];
+    if (_updateRunning || _updateStatus)
+        [rows addObject:[self valueRow:NSLocalizedString(@"Update status", @"") value:_updateStatus ?: NSLocalizedString(@"Working…", @"")]];
+    if (_updateRunning && _updateHasFileProgress)
+        [rows addObject:[self row:28 draw:^(NSRect r) {
+            [self drawLabel:NSLocalizedString(@"Files changed", @"") sub:nil
+                         in:NSMakeRect(NSMinX(r) + 12, NSMinY(r), 100, NSHeight(r)) code:NO];
+        }]];
+    [rows addObject:[self buttonRow:NSLocalizedString(@"Check for Updates…", @"") note:NSLocalizedString(@"Look for a signed PureDarwin release", @"") action:^{
+        [self runUpdateHelper:@"check"];
+    }]];
+    [rows addObject:[self buttonRow:NSLocalizedString(@"Download and Install", @"") note:NSLocalizedString(@"The update is applied during the next boot", @"") primary:YES action:^{
+        NSAlert *confirm = [[[NSAlert alloc] init] autorelease];
+        [confirm setMessageText:NSLocalizedString(@"Download this update?", @"")];
+        [confirm setInformativeText:NSLocalizedString(@"PureDarwin will verify the signed update and apply it before the next normal startup.", @"")];
+        [confirm addButtonWithTitle:NSLocalizedString(@"Download", @"")];
+        [confirm addButtonWithTitle:NSLocalizedString(@"Cancel", @"")];
+        if ([confirm runModal] == NSAlertFirstButtonReturn) [self runUpdateHelper:@"install"];
+    }]];
+    CGFloat result = [self card:rows at:y];
+    if (_updateRunning && _updateHasFileProgress) {
+        CGFloat rowY = y + ROW_MIN * 2;
+        [_updateProgressIndicator setFrame:NSMakeRect(PAD + 118, rowY + 8,
+            NSWidth([self bounds]) - 2 * PAD - 130, 12)];
+        [_updateProgressIndicator setDoubleValue:_updateProgress];
+        [_updateProgressIndicator setHidden:NO];
+    } else {
+        [_updateProgressIndicator setHidden:YES];
+    }
+    return result;
+}
+
 - (CGFloat)drawAboutAt:(CGFloat)y
 {
     return [self card:@[
@@ -2740,6 +2874,8 @@ static double pointerSpeedHeld = 0;
         return [self drawInputAt:y];
     if ([_pane isEqualToString:@"clock"])
         return [self drawClockAt:y];
+    if ([_pane isEqualToString:@"updates"])
+        return [self drawUpdatesAt:y];
     return [self drawAboutAt:y];
 }
 
@@ -2829,6 +2965,7 @@ static double pointerSpeedHeld = 0;
         trace = getenv("PD_SETTINGS_TRACE") != NULL;
 
     _dirty = dirty;
+    if (![_pane isEqualToString:@"updates"] || !_updateRunning || !_updateHasFileProgress) [_updateProgressIndicator setHidden:YES];
     // a banner-only redraw keeps the tiles' click targets, it does not draw them again
     if (!([_pane isEqualToString:@"home"] && [_search length] == 0 && NSMaxY(dirty) <= TB_H + 1 - _scroll + BANNER_H))
         [_hits removeAllObjects];

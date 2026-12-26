@@ -41,6 +41,7 @@
   IOVirtIOGPU = "VirtIO";
   IOVirtIOInput = "VirtIO";
   IOVirtIONet = "VirtIO";
+  IOVirtIOSerial = "VirtIO";
   msdosfs = "Filesystems";
   PDACPIPlatform = "Platform";
   PDAdreno = "Graphics";

@@ -1,0 +1,318 @@
+name: Publish signed updates
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: PureDarwin update version
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-pd-update
+  cancel-in-progress: false
+
+env:
+  UPDATE_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+
+jobs:
+  build-x86_64-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      UPDATE_IMAGE: full
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+      - name: Install image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xz-utils zstd
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            extra-substituters = https://hydra.lab004.dev
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
+      - name: Build x86_64 image
+        run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.${UPDATE_IMAGE}"
+      - name: Compress image for transfer
+        run: |
+          set -euo pipefail
+          image="$(find -L result -maxdepth 1 -type f -name '*.img.zst' -print -quit)"
+          if [[ -z "$image" ]]; then
+            image="$(find -L result -maxdepth 1 -type f -name '*.img' -print -quit)"
+            test -n "$image"
+            zstd -T0 -19 --long=27 "$image" -o "$RUNNER_TEMP/puredarwin-x86_64.img.zst"
+          else
+            cp "$image" "$RUNNER_TEMP/puredarwin-x86_64.img.zst"
+          fi
+          zstd -t "$RUNNER_TEMP/puredarwin-x86_64.img.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puredarwin-x86_64-image
+          path: ${{ runner.temp }}/puredarwin-x86_64.img.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  package-x86_64:
+    needs: build-x86_64-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UPDATE_ARCH: x86_64
+      PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: puredarwin-x86_64-image
+          path: ${{ runner.temp }}/image
+      - name: Install image tools
+        run: sudo apt-get update && sudo apt-get install -y xz-utils zstd openssl python3
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          test -n "$PD_UPDATE_SIGNING_KEY_B64"
+          test -n "$UPDATE_VERSION"
+      - name: Decompress and mount ext4 root read-only
+        id: rootfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/image/puredarwin-x86_64.img.zst"
+          zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-x86_64.img"
+          mkdir -p "$RUNNER_TEMP/system-root"
+          loopdev="$(sudo losetup --find --show --partscan "$RUNNER_TEMP/puredarwin-x86_64.img")"
+          echo "loopdev=$loopdev" >> "$GITHUB_OUTPUT"
+          sudo udevadm settle
+          partition="${loopdev}p2"
+          for attempt in {1..30}; do
+            [[ -b "$partition" ]] && break
+            sleep 1
+            sudo udevadm settle
+          done
+          test -b "$partition" || { echo "::error::Root partition not found on x86_64 image"; lsblk; exit 1; }
+          sudo mount -o ro,noload "$partition" "$RUNNER_TEMP/system-root"
+          test -d "$RUNNER_TEMP/system-root/System"
+          test -d "$RUNNER_TEMP/system-root/usr"
+          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
+          echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
+      - name: Package and sign x86_64 update
+        env:
+          PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/pd-update-ed25519.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$PD_UPDATE_SIGNING_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/update-signing-key.pub"
+          openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
+          openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
+          cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
+          UPDATE_BUILD="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductBuildVersion"])' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
+          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update.tar.xz"
+          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" x86_64
+      - name: Unmount root and detach image
+        if: always()
+        shell: bash
+        run: |
+          loopdev="${{ steps.rootfs.outputs.loopdev }}"
+          sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
+          if [[ -n "$loopdev" ]]; then sudo losetup -d "$loopdev" 2>/dev/null || true; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pd-update-x86_64
+          path: ${{ runner.temp }}/update-release
+          if-no-files-found: error
+
+  build-arm64-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            extra-substituters = https://hydra.lab004.dev
+            extra-trusted-public-keys = hydra.lab004.dev-1:gPXVaEarmWgIFDuqmpf+9gXetBCC9jxzkZg+CZ8cC+M=
+      - name: Build ARM64 Virt Full image
+        run: nix build -L --option download-attempts 10 --fallback ".#hydraJobs.release.arm64-virt-full"
+      - name: Compress image for transfer
+        run: |
+          set -euo pipefail
+          image="$(find -L result -maxdepth 1 -type f -name '*.img' -print -quit)"
+          if [[ -z "$image" ]]; then
+            image="$(find -L result -maxdepth 1 -type f -name '*.img.zst' -print -quit)"
+            test -n "$image"
+            cp "$image" "$RUNNER_TEMP/puredarwin-arm64.img.zst"
+          else
+            zstd -T0 -19 --long=27 "$image" -o "$RUNNER_TEMP/puredarwin-arm64.img.zst"
+          fi
+          zstd -t "$RUNNER_TEMP/puredarwin-arm64.img.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puredarwin-arm64-image
+          path: ${{ runner.temp }}/puredarwin-arm64.img.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  package-arm64:
+    needs: build-arm64-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UPDATE_ARCH: arm64
+      PD_UPDATE_SIGNING_KEY_B64: ${{ secrets.PD_UPDATE_ED25519_PRIVATE_KEY_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: puredarwin-arm64-image
+          path: ${{ runner.temp }}/image
+      - name: Install image tools
+        run: sudo apt-get update && sudo apt-get install -y zstd
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          test -n "$PD_UPDATE_SIGNING_KEY_B64"
+          test -n "$UPDATE_VERSION"
+      - name: Decompress and mount ext4 root read-only
+        id: rootfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/image/puredarwin-arm64.img.zst"
+          zstd -d "$image" -o "$RUNNER_TEMP/puredarwin-arm64.img"
+          mkdir -p "$RUNNER_TEMP/system-root"
+          loopdev="$(sudo losetup --find --show --partscan "$RUNNER_TEMP/puredarwin-arm64.img")"
+          echo "loopdev=$loopdev" >> "$GITHUB_OUTPUT"
+          sudo udevadm settle
+          partition="${loopdev}p2"
+          for attempt in {1..30}; do
+            [[ -b "$partition" ]] && break
+            sleep 1
+            sudo udevadm settle
+          done
+          test -b "$partition" || { echo "::error::Root partition not found on ARM64 image"; lsblk; exit 1; }
+          sudo mount -o ro,noload "$partition" "$RUNNER_TEMP/system-root"
+          test -d "$RUNNER_TEMP/system-root/System"
+          test -d "$RUNNER_TEMP/system-root/usr"
+          test -x "$RUNNER_TEMP/system-root/bin/neuswc"
+          test -x "$RUNNER_TEMP/system-root/usr/libexec/argon-session"
+          echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
+      - name: Package and sign ARM64 update
+        env:
+          PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/pd-update-ed25519.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$PD_UPDATE_SIGNING_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/update-signing-key.pub"
+          openssl pkey -pubin -in keys/pd-update-ed25519.pub -outform DER > "$RUNNER_TEMP/image-public.der"
+          openssl pkey -pubin -in "$RUNNER_TEMP/update-signing-key.pub" -outform DER > "$RUNNER_TEMP/secret-public.der"
+          cmp "$RUNNER_TEMP/image-public.der" "$RUNNER_TEMP/secret-public.der"
+          UPDATE_BUILD="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductBuildVersion"])' "$RUNNER_TEMP/system-root/System/Library/CoreServices/SystemVersion.plist")"
+          archive_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$UPDATE_VERSION/update-arm64.tar.xz"
+          PD_UPDATE_OUT="$RUNNER_TEMP/update-release" sh scripts/package-pd-update.sh "$RUNNER_TEMP/system-root" "$UPDATE_VERSION" "$UPDATE_BUILD" "$key" "$archive_url" arm64
+      - name: Unmount root and detach image
+        if: always()
+        shell: bash
+        run: |
+          loopdev="${{ steps.rootfs.outputs.loopdev }}"
+          sudo umount "$RUNNER_TEMP/system-root" 2>/dev/null || true
+          if [[ -n "$loopdev" ]]; then sudo losetup -d "$loopdev" 2>/dev/null || true; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pd-update-arm64
+          path: ${{ runner.temp }}/update-release
+          if-no-files-found: error
+
+  publish:
+    needs: [package-x86_64, package-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: pd-update-x86_64
+          path: artifacts/x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: pd-update-arm64
+          path: artifacts/arm64
+      - name: Verify signed update artifacts
+        run: |
+          set -euo pipefail
+          for arch in x86_64 arm64; do
+            if [[ "$arch" == arm64 ]]; then
+              manifest="artifacts/arm64/manifest"
+              signature="artifacts/arm64/manifest.sig"
+            else
+              manifest="artifacts/x86_64/manifest"
+              signature="artifacts/x86_64/manifest.sig"
+            fi
+            test "$(wc -c < "$signature")" -eq 64 || {
+              echo "::error::$arch Ed25519 signature is not 64 bytes"
+              exit 1
+            }
+            openssl pkeyutl -verify -rawin -pubin -inkey keys/pd-update-ed25519.pub \
+              -sigfile "$signature" -in "$manifest"
+          done
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$UPDATE_VERSION" >/dev/null 2>&1; then
+            gh release create "$UPDATE_VERSION" --title "PureDarwin $UPDATE_VERSION" --notes "Signed PureDarwin updates for x86_64 and arm64."
+          fi
+          gh release upload "$UPDATE_VERSION" artifacts/x86_64/update.tar.xz artifacts/arm64/update-arm64.tar.xz --clobber
+      - name: Assemble update feeds
+        run: |
+          set -euo pipefail
+          mkdir -p site/updates/x86_64 site/updates/arm64
+          cp artifacts/x86_64/manifest artifacts/x86_64/manifest.sig site/updates/x86_64/
+          cp artifacts/arm64/manifest artifacts/arm64/manifest.sig site/updates/arm64/
+          printf '<!doctype html>\n<meta charset="utf-8">\n<title>PureDarwin updates</title>\n<p>Choose the feed matching your system architecture.</p>\n' > site/index.html
+          touch site/.nojekyll
+      - uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ./site
+          force_orphan: false
+          keep_files: false
+          commit_message: "Publish PureDarwin $UPDATE_VERSION x86_64 and arm64 updates"

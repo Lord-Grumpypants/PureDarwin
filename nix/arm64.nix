@@ -1955,6 +1955,7 @@ EOF
     puredarwinArch = "arm64";
     inherit arm64CrossToolchain;
     prebuiltLibSystem = libSystemArm64Build;
+    extraCmakeFlags = [ "-DPUREDARWIN_COREFOUNDATION_PREFIX=${coreFoundationArm64Build}" "-DPD_OPENSSL_PREFIX=${opensslArm64Build}" "-DPD_XZ_PREFIX=${xzArm64Build}" ];
     # the xorg drivers build against the arm64 server sdk
     xorgDriverIncludes = [
       "${xorgNoGlxArm64Build}/usr/include/xorg"
@@ -2222,7 +2223,7 @@ EOF
     buildTargets = [
       "IOPCIFamily" "IOStorageFamily" "IOCDStorageFamily.kext"
       "IODVDStorageFamily.kext" "IOBDStorageFamily.kext" "IOVirtIOFamily.kext"
-      "IOVirtIONet.kext" "IONetworkingFamily.kext" "IOHIDFamily.kext"
+      "IOVirtIONet.kext" "IOVirtIOSerial.kext" "IONetworkingFamily.kext" "IOHIDFamily.kext"
       "RavynAHCIPort.kext" "ext4.kext" "Ext4FileSystemDriver.kext"
       "ApfsFileSystemDriver.kext"
       "AppleFileSystemDriver.kext" "corecrypto.kext" "pthread.kext" "amfi.kext"
@@ -2261,7 +2262,7 @@ EOF
       "PDPowerVR.kext" "PDSun60iDisplay.kext" "PDTegraDisplay.kext" "PDTegraXUSB.kext" "PDUSBNCM.kext"
       "IOPCIFamily.kext" "IOStorageFamily.kext" "IOCDStorageFamily.kext"
       "IODVDStorageFamily.kext" "IOBDStorageFamily.kext" "IOVirtIOFamily.kext"
-      "IOVirtIONet.kext" "IONetworkingFamily.kext" "IOHIDFamily.kext"
+      "IOVirtIONet.kext" "IOVirtIOSerial.kext" "IONetworkingFamily.kext" "IOHIDFamily.kext"
       "RavynAHCIPort.kext" "ext4.kext" "Ext4FileSystemDriver.kext"
       "ApfsFileSystemDriver.kext"
       "AppleFileSystemDriver.kext" "corecrypto.kext" "pthread.kext" "amfi.kext"
@@ -2292,7 +2293,7 @@ EOF
     # each part under its own licence
     passthru.licenceComponents = [ libSystemArm64Build icuCoreArm64Build libcxxabiDylibArm64Build libcxxDylibArm64Build
       libobjcArm64Build coreFoundationArm64Build foundationArm64Build iokitArm64Build launchdArm64Build launchctlArm64Build
-      userlandArm64Build kernel kextsArm64Build ];
+      userlandArm64Build pdArm64.cctools kernel kextsArm64Build ];
   } ''
     mkdir -p "$out"
     cp -a ${libSystemArm64Build}/. "$out/"
@@ -2324,6 +2325,9 @@ EOF
       rm -rf "$out/pd-sbin"
     fi
     cp -a ${userlandArm64Build}/. "$out/"
+    chmod -R u+w "$out"
+    # Native ARM64 cctools, including the guest /usr/bin/ld linker.
+    cp -a ${pdArm64.cctools}/. "$out/"
     chmod -R u+w "$out"
     cp -a ${kernel}/. "$out/"
     chmod -R u+w "$out"
@@ -2363,6 +2367,8 @@ EOF
       rm -rf "$out/pd-sbin"
     fi
     cp -a ${userlandArm64Build}/. "$out/"
+    chmod -R u+w "$out"
+    cp -a ${pdArm64.cctools}/. "$out/"
     chmod -R u+w "$out"
   '';
 
