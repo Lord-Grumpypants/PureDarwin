@@ -2293,7 +2293,7 @@ EOF
     # each part under its own licence
     passthru.licenceComponents = [ libSystemArm64Build icuCoreArm64Build libcxxabiDylibArm64Build libcxxDylibArm64Build
       libobjcArm64Build coreFoundationArm64Build foundationArm64Build iokitArm64Build launchdArm64Build launchctlArm64Build
-      userlandArm64Build kernel kextsArm64Build ];
+      userlandArm64Build pdArm64.cctools kernel kextsArm64Build ];
   } ''
     mkdir -p "$out"
     cp -a ${libSystemArm64Build}/. "$out/"
@@ -2325,6 +2325,9 @@ EOF
       rm -rf "$out/pd-sbin"
     fi
     cp -a ${userlandArm64Build}/. "$out/"
+    chmod -R u+w "$out"
+    # Native ARM64 cctools, including the guest /usr/bin/ld linker.
+    cp -a ${pdArm64.cctools}/. "$out/"
     chmod -R u+w "$out"
     cp -a ${kernel}/. "$out/"
     chmod -R u+w "$out"
