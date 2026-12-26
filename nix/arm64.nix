@@ -2368,6 +2368,8 @@ EOF
     fi
     cp -a ${userlandArm64Build}/. "$out/"
     chmod -R u+w "$out"
+    cp -a ${pdArm64.cctools}/. "$out/"
+    chmod -R u+w "$out"
   '';
 
   splitBaseSystemArm64VirtMinimal = mkSplitBaseSystemArm64Minimal {
