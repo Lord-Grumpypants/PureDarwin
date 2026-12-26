@@ -159,6 +159,9 @@ bool IOVirtIOSerial::start(IOService *provider)
 
     if (!postControlRx()) return false;
     fTransport.setDriverOk();
+    // sendControl() requires the transport to be marked online. The workloop
+    // is installed below, before any control packets can be consumed.
+    fOnline = true;
     // DEVICE_READY uses the reserved BAD_ID value, not a real port ID.
     if (!sendControl(0xffffffffU, kConsoleDeviceReady, 1)) {
         IOLog("IOVirtIOSerial: failed to announce DEVICE_READY\n");
