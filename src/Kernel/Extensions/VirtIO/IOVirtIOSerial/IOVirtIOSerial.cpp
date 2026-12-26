@@ -271,7 +271,10 @@ void IOVirtIOSerial::pollControl()
                 if (portId < fMaxPorts) {
                     if (!fPortAdded[portId]) {
                         fPortAdded[portId] = true;
-                        if (postPortRx((uint16_t)portId)) {
+                        // A removed port may still have its single RX
+                        // descriptor queued; reuse it when the host re-adds
+                        // the same port ID instead of posting a duplicate.
+                        if (fPortRxPosted[portId] || postPortRx((uint16_t)portId)) {
                             IOLog("IOVirtIOSerial: added port id=%u\n", portId);
                             sendControl(portId, kConsolePortReady, 1);
                         } else {
@@ -310,7 +313,8 @@ void IOVirtIOSerial::pollControl()
                     IOLog("IOVirtIOSerial: SPICE port removed\n");
                 }
                 fPortAdded[portId] = false;
-                fPortRxPosted[portId] = false;
+                // Keep the RX descriptor ownership state: an outstanding
+                // descriptor cannot be reclaimed until its used-ring entry arrives.
             }
         }
         fTransport.freeDescChain(&fCtrlRxQ, descId);
