@@ -215,9 +215,51 @@ static int decompress_xz(void)
     lzma_end(&z);close(in);if(fsync(out))ok=0;close(out);
     if(!ok){unlink(tmp);return -1;} if(rename(tmp,CACHE "/verified.tar")){unlink(tmp);return -1;}return 0;
 }
+/* A relative symlink target is resolved from the link's parent directory. */
+static int allowed_symlink_target(const char *member, const char *target)
+{
+    if (!member || !target || !*target || target[0] == '/' || strstr(target, "//"))
+        return 0;
+
+    char resolved[PATH_MAX];
+    size_t used = 0;
+    const char *slash = strrchr(member, '/');
+    size_t parent_len = slash ? (size_t)(slash - member) : 0;
+    if (parent_len >= sizeof(resolved)) return 0;
+    if (parent_len) {
+        memcpy(resolved, member, parent_len);
+        used = parent_len;
+    }
+    resolved[used] = 0;
+
+    const char *part = target;
+    while (*part) {
+        const char *end = strchr(part, '/');
+        size_t n = end ? (size_t)(end - part) : strlen(part);
+        if (!n || (n == 1 && part[0] == '.')) {
+            /* Ignore "." components. */
+        } else if (n == 2 && part[0] == '.' && part[1] == '.') {
+            if (!used) return 0;
+            char *last = strrchr(resolved, '/');
+            used = last ? (size_t)(last - resolved) : 0;
+            resolved[used] = 0;
+        } else {
+            if (used + (used ? 1 : 0) + n >= sizeof(resolved)) return 0;
+            if (used) resolved[used++] = '/';
+            memcpy(resolved + used, part, n);
+            used += n;
+            resolved[used] = 0;
+        }
+        if (!end) break;
+        part = end + 1;
+    }
+    return allowed_path(resolved);
+}
+
 static int allowed_path(const char *p)
 {
-    if(!p||!*p||p[0]=='/'||strstr(p,"../")||!strcmp(p,"..")||strstr(p,"/..")||strstr(p,"//"))return 0;
+    if (!p || !*p || p[0] == '/' || strstr(p, "../") ||
+        !strcmp(p, "..") || strstr(p, "/..") || strstr(p, "//")) return 0;
     if(!strncmp(p,"Applications",12)&&(p[12]==0||p[12]=='/')){
         /* Permit explicit parent directories, but files must remain inside an .app bundle. */
         if(!p[12]||!p[13])return 1;
@@ -261,7 +303,16 @@ static int check_tar_names(void)
     while (fgets(line, sizeof(line), fp)) {
         size_t n = strlen(line);
         if (n && line[n - 1] == '\n') line[--n] = 0;
-        if (!n || n >= PATH_MAX || !allowed_path(line)) {
+        char *link = strstr(line, " -> ");
+        int path_ok = 0;
+        if (link) {
+            *link = 0;
+            path_ok = allowed_path(line) && allowed_symlink_target(line, link + 4);
+            *link = ' ';
+        } else {
+            path_ok = allowed_path(line);
+        }
+        if (!n || n >= PATH_MAX || !path_ok) {
             char diagnostic[PATH_MAX + 96];
             (void)snprintf(diagnostic, sizeof(diagnostic),
                            "pd-update-installer: rejected archive path: %s\n", line);
