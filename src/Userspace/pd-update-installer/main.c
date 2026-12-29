@@ -215,6 +215,8 @@ static int decompress_xz(void)
     lzma_end(&z);close(in);if(fsync(out))ok=0;close(out);
     if(!ok){unlink(tmp);return -1;} if(rename(tmp,CACHE "/verified.tar")){unlink(tmp);return -1;}return 0;
 }
+static int allowed_path(const char *p);
+
 /* A relative symlink target is resolved from the link's parent directory. */
 static int allowed_symlink_target(const char *member, const char *target)
 {
