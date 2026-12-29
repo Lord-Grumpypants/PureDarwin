@@ -31,7 +31,7 @@ public:
     bool hasReceivedData();
     void recordSelect(struct proc *p, void *wql);
 private:
-    enum { kRxCapacity = 65536, kBufferSize = 4096, kControlSize = 128, kMaxPorts = 16 };
+    enum { kRxCapacity = 65536, kBufferSize = 4096, kControlSize = 128, kMaxPorts = 31 };
     IOPCIDevice *fPCI;
     IOVirtIOTransport fTransport;
     VirtQueue fCtrlRxQ, fCtrlTxQ;
