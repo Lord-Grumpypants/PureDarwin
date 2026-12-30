@@ -217,24 +217,29 @@ static int decompress_xz(void)
 }
 static int allowed_path(const char *p);
 
-/* A relative symlink target is resolved from the link's parent directory. */
+/* Resolve relative links from their parent; absolute links from the image root. */
 static int allowed_symlink_target(const char *member, const char *target)
 {
-    if (!member || !target || !*target || target[0] == '/' || strstr(target, "//"))
+    if (!member || !target || !*target || strstr(target, "//"))
         return 0;
 
     char resolved[PATH_MAX];
     size_t used = 0;
-    const char *slash = strrchr(member, '/');
-    size_t parent_len = slash ? (size_t)(slash - member) : 0;
-    if (parent_len >= sizeof(resolved)) return 0;
-    if (parent_len) {
-        memcpy(resolved, member, parent_len);
-        used = parent_len;
+    int absolute = target[0] == '/';
+    if (!absolute) {
+        const char *slash = strrchr(member, '/');
+        size_t parent_len = slash ? (size_t)(slash - member) : 0;
+        if (parent_len >= sizeof(resolved)) return 0;
+        if (parent_len) {
+            memcpy(resolved, member, parent_len);
+            used = parent_len;
+        }
     }
     resolved[used] = 0;
 
-    const char *part = target;
+    /* A single leading slash means the target is rooted inside the image. */
+    const char *part = absolute ? target + 1 : target;
+    if (!*part) return 0;
     while (*part) {
         const char *end = strchr(part, '/');
         size_t n = end ? (size_t)(end - part) : strlen(part);
