@@ -264,8 +264,21 @@ void IOVirtIOSerial::pollControl()
 {
     uint32_t length = 0; uint16_t descId = 0;
     while (fTransport.pollForCompletion(&fCtrlRxQ, 0, &length, &descId)) {
-        if (length >= sizeof(ConsoleControl)) {
-            const uint8_t *raw = (const uint8_t *)fCtrlRx->getBytesNoCopy();
+        // QEMU may respond immediately to PORT_READY with PORT_NAME. Return
+        // the completed control-RX descriptor before sending that response,
+        // otherwise the host can find no receive buffer and drop the message.
+        // Preserve the packet first because reposting reuses fCtrlRx.
+        uint8_t packet[kControlSize];
+        uint32_t packetLength = MIN(length, (uint32_t)kControlSize);
+        if (packetLength)
+            bcopy(fCtrlRx->getBytesNoCopy(), packet, packetLength);
+
+        fTransport.freeDescChain(&fCtrlRxQ, descId);
+        if (!postControlRx()) { fOnline = false; return; }
+        fTransport.notify(&fCtrlRxQ);
+
+        if (packetLength >= sizeof(ConsoleControl)) {
+            const uint8_t *raw = packet;
             const ConsoleControl *msg = (const ConsoleControl *)raw;
             const uint32_t portId = OSSwapLittleToHostInt32(msg->id);
             const uint16_t event = OSSwapLittleToHostInt16(msg->event);
@@ -279,7 +292,7 @@ void IOVirtIOSerial::pollControl()
                         // descriptor queued; reuse it when the host re-adds
                         // the same port ID instead of posting a duplicate.
                         if (fPortRxPosted[portId] || postPortRx((uint16_t)portId)) {
-                            IOLog("IOVirtIOSerial: added port id=%u\n", portId);
+                            IOLog("IOVirtIOSerial: added port id=%u\\n", portId);
                             sendControl(portId, kConsolePortReady, 1);
                         } else {
                             fPortAdded[portId] = false;
@@ -289,41 +302,38 @@ void IOVirtIOSerial::pollControl()
                         sendControl(portId, kConsolePortReady, 1);
                     }
                 } else {
-                    IOLog("IOVirtIOSerial: out-of-range PORT_ADD id=%u max=%u\n", portId, fMaxPorts);
+                    IOLog("IOVirtIOSerial: out-of-range PORT_ADD id=%u max=%u\\n", portId, fMaxPorts);
                     sendControl(portId, kConsolePortReady, 0);
                 }
             } else if (event == kConsolePortName && portId < fMaxPorts &&
-                       length > sizeof(ConsoleControl) && fPortAdded[portId]) {
+                       packetLength > sizeof(ConsoleControl) && fPortAdded[portId]) {
                 const char *name = (const char *)(raw + sizeof(ConsoleControl));
-                size_t n = length - sizeof(ConsoleControl);
+                size_t n = packetLength - sizeof(ConsoleControl);
                 const size_t wanted = sizeof("com.redhat.spice.0") - 1;
                 if (n >= wanted && !strncmp(name, "com.redhat.spice.0", wanted) &&
-                    (n == wanted || name[wanted] == '\0')) {
+                    (n == wanted || name[wanted] == '\\0')) {
                     fPortId = (uint16_t)portId;
                     fChannelNamed = true;
-                    IOLog("IOVirtIOSerial: found SPICE port id=%u\n", fPortId);
+                    IOLog("IOVirtIOSerial: found SPICE port id=%u\\n", fPortId);
                     registerDeviceNode();
                 } else {
-                    IOLog("IOVirtIOSerial: port %u name=%.*s\n", portId,
+                    IOLog("IOVirtIOSerial: port %u name=%.*s\\n", portId,
                           (int)MIN(n, (size_t)64), name);
                 }
             } else if (event == kConsolePortOpen && portId == fPortId && fChannelNamed) {
                 fHostOpen = value != 0;
-                IOLog("IOVirtIOSerial: SPICE port %s\n", fHostOpen ? "opened" : "closed");
+                IOLog("IOVirtIOSerial: SPICE port %s\\n", fHostOpen ? "opened" : "closed");
             } else if (event == kConsolePortRemove && portId < fMaxPorts) {
                 if (portId == fPortId) {
                     fHostOpen = false; fChannelNamed = false;
                     unregisterDeviceNode();
-                    IOLog("IOVirtIOSerial: SPICE port removed\n");
+                    IOLog("IOVirtIOSerial: SPICE port removed\\n");
                 }
                 fPortAdded[portId] = false;
                 // Keep the RX descriptor ownership state: an outstanding
                 // descriptor cannot be reclaimed until its used-ring entry arrives.
             }
         }
-        fTransport.freeDescChain(&fCtrlRxQ, descId);
-        if (!postControlRx()) { fOnline = false; return; }
-        fTransport.notify(&fCtrlRxQ);
     }
 }
 
