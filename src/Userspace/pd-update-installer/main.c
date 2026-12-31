@@ -29,8 +29,6 @@
 #define MAX_JOURNAL (64U * 1024U * 1024U)
 #define OBSOLETE STAGING "/System/Library/PDUpdate/obsolete"
 
-static const char *roots[] = { "System", "usr", "bin", "sbin", "etc", "Applications" };
-
 static void message(const char *s) { (void)write(2, s, strlen(s)); }
 static int run(const char *path, char *const argv[])
 {
@@ -215,130 +213,6 @@ static int decompress_xz(void)
     lzma_end(&z);close(in);if(fsync(out))ok=0;close(out);
     if(!ok){unlink(tmp);return -1;} if(rename(tmp,CACHE "/verified.tar")){unlink(tmp);return -1;}return 0;
 }
-static int allowed_path(const char *p);
-
-/* Resolve relative links from their parent; absolute links from the image root. */
-static int allowed_symlink_target(const char *member, const char *target)
-{
-    if (!member || !target || !*target || strstr(target, "//"))
-        return 0;
-
-    char resolved[PATH_MAX];
-    size_t used = 0;
-    int absolute = target[0] == '/';
-    if (!absolute) {
-        const char *slash = strrchr(member, '/');
-        size_t parent_len = slash ? (size_t)(slash - member) : 0;
-        if (parent_len >= sizeof(resolved)) return 0;
-        if (parent_len) {
-            memcpy(resolved, member, parent_len);
-            used = parent_len;
-        }
-    }
-    resolved[used] = 0;
-
-    /* A single leading slash means the target is rooted inside the image. */
-    const char *part = absolute ? target + 1 : target;
-    if (!*part) return 0;
-    while (*part) {
-        const char *end = strchr(part, '/');
-        size_t n = end ? (size_t)(end - part) : strlen(part);
-        if (!n || (n == 1 && part[0] == '.')) {
-            /* Ignore "." components. */
-        } else if (n == 2 && part[0] == '.' && part[1] == '.') {
-            if (!used) return 0;
-            char *last = strrchr(resolved, '/');
-            used = last ? (size_t)(last - resolved) : 0;
-            resolved[used] = 0;
-        } else {
-            if (used + (used ? 1 : 0) + n >= sizeof(resolved)) return 0;
-            if (used) resolved[used++] = '/';
-            memcpy(resolved + used, part, n);
-            used += n;
-            resolved[used] = 0;
-        }
-        if (!end) break;
-        part = end + 1;
-    }
-    return allowed_path(resolved);
-}
-
-static int allowed_path(const char *p)
-{
-    if (!p || !*p || p[0] == '/' || strstr(p, "../") ||
-        !strcmp(p, "..") || strstr(p, "/..") || strstr(p, "//")) return 0;
-    if(!strncmp(p,"Applications",12)&&(p[12]==0||p[12]=='/')){
-        /* Permit explicit parent directories, but files must remain inside an .app bundle. */
-        if(!p[12]||!p[13])return 1;
-        size_t path_len = strlen(p);
-        if (p[path_len - 1] == '/') return 1;
-        const char *component=p+13;
-        while(*component){
-            const char *slash=strchr(component,'/');
-            size_t n=slash?(size_t)(slash-component):strlen(component);
-            if(n>4&&!memcmp(component+n-4,".app",4))return 1;
-            if(!slash)return 0;
-            component=slash+1;
-        }
-        return 0;
-    }
-    for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++){
-        size_t n=strlen(roots[i]); if(!strncmp(p,roots[i],n)&&(p[n]==0||p[n]=='/'))return 1;
-    }
-    return 0;
-}
-
-/* Inspect archive names before extraction; only known system roots are accepted. */
-static int check_tar_names(void)
-{
-    int fds[2];
-    if (pipe(fds) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
-    if (pid == 0) {
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        close(fds[1]);
-        execl("/usr/bin/tar", "tar", "-tf", CACHE "/verified.tar", (char *)NULL);
-        _exit(127);
-    }
-    close(fds[1]);
-    FILE *fp = fdopen(fds[0], "r");
-    if (!fp) { close(fds[0]); (void)waitpid(pid, NULL, 0); return -1; }
-    char line[PATH_MAX + 2];
-    int ok = 1, count = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        size_t n = strlen(line);
-        if (n && line[n - 1] == '\n') line[--n] = 0;
-        char *link = strstr(line, " -> ");
-        int path_ok = 0;
-        if (link) {
-            *link = 0;
-            path_ok = allowed_path(line) && allowed_symlink_target(line, link + 4);
-            *link = ' ';
-        } else {
-            path_ok = allowed_path(line);
-        }
-        if (!n || n >= PATH_MAX || !path_ok) {
-            char diagnostic[PATH_MAX + 96];
-            (void)snprintf(diagnostic, sizeof(diagnostic),
-                           "pd-update-installer: rejected archive path: %s\n", line);
-            message(diagnostic);
-            ok = 0;
-            break;
-        }
-        if (++count > 200000) {
-            message("pd-update-installer: archive contains too many entries\n");
-            ok = 0;
-            break;
-        }
-    }
-    if (ferror(fp)) ok = 0;
-    fclose(fp);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
-    return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 && count > 0 ? 0 : -1;
-}
 static int append_journal(char kind,const char *root)
 {
     int fd=open(JOURNAL,O_WRONLY|O_CREAT|O_APPEND,0600);if(fd<0)return -1;
@@ -361,9 +235,19 @@ static int journal_valid(const char *op)
 /* Journal paths may include implicit Applications parent directories. */
 static int safe_tree_path(const char *p)
 {
-    if (!p || !*p || p[0]=='/' || strstr(p,"../") || !strcmp(p,"..") ||
-        strstr(p,"/..") || strstr(p,"//")) return 0;
-    return !strncmp(p,"Applications/",13) || allowed_path(p);
+    if (!p || !*p || p[0] == '/' || p[strlen(p) - 1] == '/') return 0;
+    const char *component = p;
+    for (const char *q = p; ; ++q) {
+        if (*q == '/' || *q == '\0') {
+            size_t n = (size_t)(q - component);
+            if (!n || (n == 1 && component[0] == '.') ||
+                (n == 2 && component[0] == '.' && component[1] == '.'))
+                return 0;
+            if (!*q) break;
+            component = q + 1;
+        }
+    }
+    return 1;
 }
 
 /* mkdir -p for the parent directories of an absolute path */
@@ -476,12 +360,9 @@ static void emit_file_progress(void)
 static int prepare_file_progress(void)
 {
     g_file_total = g_file_done = 0;
-    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof(path), STAGING "/%s", roots[i]) >= (int)sizeof(path)) return -1;
-        if (exists(path) && count_staged_files(path, &g_file_total) != 0) return -1;
-    }
-    if (count_obsolete_files(&g_file_total) != 0 || !g_file_total) return -1;
+    if (count_staged_files(STAGING, &g_file_total) != 0 ||
+        count_obsolete_files(&g_file_total) != 0 || !g_file_total)
+        return -1;
     emit_file_progress();
     return 0;
 }
@@ -493,8 +374,6 @@ static int install_node(const char *rel, int *count)
         snprintf(live,sizeof(live),"/%s",rel)>=(int)sizeof(live) ||
         snprintf(saved,sizeof(saved),BACKUP "/%s",rel)>=(int)sizeof(saved) ||
         lstat(staged,&st)) return -1;
-
-    if (!(S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) && !allowed_path(rel)) return -1;
 
     if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
         struct stat dst;
@@ -537,11 +416,22 @@ static int install_node(const char *rel, int *count)
     emit_file_progress();
     return 0;
 }
-static int install_tree(const char *root,int *count)
+static int install_staged_tree(int *count)
 {
-    char staged[PATH_MAX];
-    if(snprintf(staged,sizeof(staged),STAGING "/%s",root)>=(int)sizeof(staged))return -1;
-    return exists(staged)?install_node(root,count):0;
+    DIR *dir = opendir(STAGING);
+    if (!dir) return -1;
+    struct dirent *entry;
+    int rc = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        if (!safe_tree_path(entry->d_name) || install_node(entry->d_name, count)) {
+            rc = -1;
+            break;
+        }
+    }
+    if (closedir(dir) != 0) rc = -1;
+    return rc;
 }
 /* Payload may list system apps that no longer ship, one "Applications/<name>.app" per line. */
 static int remove_obsolete(int *count)
@@ -555,7 +445,7 @@ static int remove_obsolete(int *count)
         size_t n = strlen(l);
         char live[PATH_MAX], saved[PATH_MAX];
         if (n < 18 || strncmp(l, "Applications/", 13) || strcmp(l + n - 4, ".app") ||
-            strchr(l + 13, '/') || !allowed_path(l) ||
+            strchr(l + 13, '/') || !safe_tree_path(l) ||
             snprintf(live, sizeof(live), "/%s", l) >= (int)sizeof(live) ||
             snprintf(saved, sizeof(saved), BACKUP "/%s", l) >= (int)sizeof(saved)) { rc = -1; break; }
         if (!exists(live)) continue;
@@ -579,8 +469,7 @@ static int apply_update(void)
     if (prepare_file_progress() != 0) return -1;
     int count=0;
     if(remove_obsolete(&count))return -1;
-    for(size_t i=0;i<sizeof(roots)/sizeof(roots[0]);i++)
-        if(install_tree(roots[i],&count))return -1;
+    if (install_staged_tree(&count)) return -1;
     if(!count || g_file_done != g_file_total || sync_dir("/") || sync_dir(CACHE)) return -1;
     if(append_journal('C',"committed"))return -1;
     message("PDUPDATE:complete:100:Update committed; cleaning transaction data\n");
@@ -613,7 +502,7 @@ int main(void)
         message("pd-update-installer: update validation failed\\n");return 1;
     }
     message("PDUPDATE:stage:30:Decompressing and validating archive\\n");
-    if(decompress_xz()||check_tar_names()){
+    if(decompress_xz()){
         message("pd-update-installer: update validation failed\n");return 1;
     }
     message("PDUPDATE:stage:55:Applying update transaction\\n");
