@@ -22,6 +22,7 @@ struct VirtIOSerialPort {
     IOLock *ringLock;
     struct selinfo selInfo;
     void *devNode;
+    void *nameNode;
     bool added, named, rxPosted, hostOpen, guestOpen;
 };
 
