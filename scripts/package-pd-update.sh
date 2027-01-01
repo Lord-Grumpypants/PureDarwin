@@ -21,21 +21,17 @@ OUT=${PD_UPDATE_OUT:-"$PWD/pd-update-release"}
 mkdir -p "$OUT"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pd-update.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
-skip() { case " ${PD_UPDATE_SKIP_ROOTS:-} " in *" $1 "*) return 0 ;; esac; return 1; }
-# /Applications is shared with the user. Only .app bundles are packaged,
-# preserving their paths while omitting ordinary parent directories such as Utilities.
-set --
-for d in System usr bin sbin etc Applications; do
-  skip "$d" && continue
-  [ ! -e "$ROOT/$d" ] || set -- "$@" "$d"
-done
-[ "$#" -gt 0 ] || { echo "No supported system roots found" >&2; exit 1; }
-python3 - "$ROOT" "$TMP/update.tar" "$@" <<'PY'
+# Package every top-level system-root entry except user data and shared
+# Library state. Applications is handled specially: include only real .app
+# bundles, preserving their paths and omitting ordinary parent directories.
+python3 - "$ROOT" "$TMP/update.tar" <<'PY'
 import os
 import sys
 import tarfile
 
-root, output, *names = sys.argv[1:]
+root, output = sys.argv[1:]
+excluded = {"Users", "Library"}
+
 def root_owner(member):
     member.uid = 0
     member.gid = 0
@@ -44,13 +40,19 @@ def root_owner(member):
     return member
 
 with tarfile.open(output, "w", format=tarfile.PAX_FORMAT) as archive:
-    for name in names:
+    for name in sorted(os.listdir(root)):
+        if name in excluded:
+            continue
+
         path = os.path.join(root, name)
 
         if name == "Applications":
-            # Keep the root entry, but do not recursively archive user-owned
-            # directories. Add every real .app bundle at its original path.
+            # Preserve the Applications directory, but package only real
+            # .app bundles rather than user-owned parent directories.
             archive.add(path, arcname=name, recursive=False, filter=root_owner)
+            if not os.path.isdir(path) or os.path.islink(path):
+                continue
+
             for current, dirs, _files in os.walk(path, topdown=True, followlinks=False):
                 dirs.sort()
                 for entry in dirs[:]:
@@ -63,8 +65,7 @@ with tarfile.open(output, "w", format=tarfile.PAX_FORMAT) as archive:
                             recursive=True,
                             filter=root_owner,
                         )
-                        # An app bundle is an atomic application tree. Do not
-                        # separately discover nested .app directories inside it.
+                        # Treat each app bundle as an atomic application tree.
                         dirs.remove(entry)
             continue
 
