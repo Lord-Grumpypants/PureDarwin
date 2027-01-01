@@ -2126,6 +2126,7 @@ EOF
   ];
   imageExtraPackagesArm64Nox = [
     zshArm64Build libiconvArm64Build toyboxArm64Build asmjitTestArm64Build
+    pdArm64.tzdata
   ] ++ lib.attrValues imageExtraPackageSetArm64Nox ++ argonDesktopArm64Packages;
   # the generic image's extra set for the x13s, all but sway (with wlroots) and the virtio gpu stack: virgl's
   # mesa, its gbm, demos and libdrm (the a690 bundle has msm's), pd-virgl-shim, and fastfetch's gl build
