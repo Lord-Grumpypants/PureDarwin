@@ -146,6 +146,11 @@ bool IOVirtIOSerial::start(IOService *provider)
         }
         bzero(fPortRx[i]->getBytesNoCopy(), kBufferSize);
         bzero(fPortTx[i]->getBytesNoCopy(), kBufferSize);
+        fPorts[i].rxRing = (uint8_t *)IOMalloc(kRxCapacity);
+        if (!fPorts[i].rxRing) {
+            IOLog("IOVirtIOSerial: receive ring allocation failed for port %u\\n", i);
+            return false;
+        }
         bzero(fPorts[i].rxRing, kRxCapacity);
         bzero(&fPorts[i].selInfo, sizeof(fPorts[i].selInfo));
     }
@@ -284,7 +289,7 @@ bool IOVirtIOSerial::publishPort(uint16_t id)
                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') ? c : '_';
         }
         safe[n] = '\0';
-        if (n && devfs_make_link(p->devNode, "virtio-ports/%s", safe) != 0)
+        if (n && devfs_make_link(p->devNode, "%s", safe) != 0)
             IOLog("IOVirtIOSerial: named link unavailable for port %u (%s)\n", id, safe);
         else
             IOLog("IOVirtIOSerial: port %u name=%s device=/dev/vport0p%u\n", id, p->name, id);
@@ -521,6 +526,7 @@ void IOVirtIOSerial::free()
         fTransport.freeQueue(&fPortRxQ[i]);
         fTransport.freeQueue(&fPortTxQ[i]);
         if (fPorts[i].ringLock) { IOLockFree(fPorts[i].ringLock); fPorts[i].ringLock = 0; }
+        if (fPorts[i].rxRing) { IOFree(fPorts[i].rxRing, kRxCapacity); fPorts[i].rxRing = 0; }
     }
     fTransport.freeQueue(&fCtrlRxQ);
     fTransport.freeQueue(&fCtrlTxQ);

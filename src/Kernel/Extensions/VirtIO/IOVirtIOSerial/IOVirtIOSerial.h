@@ -17,7 +17,7 @@ struct proc;
 
 struct VirtIOSerialPort {
     char name[128];
-    uint8_t rxRing[65536];
+    uint8_t *rxRing;
     uint32_t rxHead, rxTail;
     IOLock *ringLock;
     struct selinfo selInfo;

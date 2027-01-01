@@ -24,7 +24,7 @@
 #define CAP_CLIPBOARD (1u << 3)
 #define CAP_CLIPBOARD_BY_DEMAND (1u << 5)
 #define MAX_FRAME (4u * 1024u * 1024u)
-#define DEFAULT_PORT "/dev/virtio-ports/com.redhat.spice.0"
+#define DEFAULT_PORT "/dev/com.redhat.spice.0"
 
 typedef struct __attribute__((packed)) { uint32_t port, size; } Chunk;
 typedef struct __attribute__((packed)) { uint32_t protocol, type; uint64_t opaque; uint32_t size; } Agent;
@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
         fd = open(path, O_RDWR | O_NONBLOCK);
         if (fd < 0) {
             fprintf(stderr, "spice-vdagent: cannot open named VirtIO port %s: %s\n", path, strerror(errno));
-            fprintf(stderr, "spice-vdagent: check /dev/virtio-ports and the IOVirtIOSerial log\n");
+            fprintf(stderr, "spice-vdagent: check /dev/vport0pN and the IOVirtIOSerial log\n");
             return 1;
         }
         NSLog(@"SPICE clipboard agent connected to %s", path);
