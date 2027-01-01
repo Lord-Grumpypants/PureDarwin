@@ -1,5 +1,4 @@
-// Tiny SPICE clipboard agent for PureDarwin's VirtIO serial channel.
-// Build: clang -O2 -Wall -framework AppKit -o spice-vdagent spice-vdagent.m
+// SPICE clipboard agent for the generic VirtIO console named-port interface.
 #import <Foundation/Foundation.h>
 #import <AppKit/NSPasteboard.h>
 #include <sys/types.h>
@@ -25,6 +24,7 @@
 #define CAP_CLIPBOARD (1u << 3)
 #define CAP_CLIPBOARD_BY_DEMAND (1u << 5)
 #define MAX_FRAME (4u * 1024u * 1024u)
+#define DEFAULT_PORT "/dev/virtio-ports/com.redhat.spice.0"
 
 typedef struct __attribute__((packed)) { uint32_t port, size; } Chunk;
 typedef struct __attribute__((packed)) { uint32_t protocol, type; uint64_t opaque; uint32_t size; } Agent;
@@ -44,28 +44,22 @@ static int write_all(const void *buf, size_t n) {
     }
     return 0;
 }
-
 static int send_msg(uint32_t port, uint32_t type, const void *data, uint32_t size) {
     Chunk c = { port, (uint32_t)(sizeof(Agent) + size) };
     Agent a = { VD_PROTOCOL, type, 0, size };
     return write_all(&c, sizeof(c)) || write_all(&a, sizeof(a)) || (size && write_all(data, size));
 }
-
 static void announce_caps(int request) {
     uint32_t payload[2] = { (uint32_t)request, CAP_CLIPBOARD | CAP_CLIPBOARD_BY_DEMAND };
     send_msg(PORT_CLIENT, MSG_CAPS, payload, sizeof(payload));
 }
-
 static NSString *local_text(void) {
     return [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
 }
-
 static void send_grab(void) {
     uint32_t type = CLIP_UTF8;
-    if (send_msg(PORT_CLIENT, MSG_GRAB, &type, sizeof(type)) == 0)
-        localHasClipboard = 1;
+    if (send_msg(PORT_CLIENT, MSG_GRAB, &type, sizeof(type)) == 0) localHasClipboard = 1;
 }
-
 static void send_clipboard(uint32_t port) {
     NSString *s = local_text();
     if (!s) return;
@@ -80,7 +74,6 @@ static void send_clipboard(uint32_t port) {
     send_msg(port, MSG_CLIPBOARD, p, sizeof(uint32_t) + n);
     free(p);
 }
-
 static void handle_agent(uint32_t port, const uint8_t *buf, size_t len) {
     if (len < sizeof(Agent)) return;
     const Agent *a = (const Agent *)buf;
@@ -91,9 +84,11 @@ static void handle_agent(uint32_t port, const uint8_t *buf, size_t len) {
     case MSG_CAPS:
         if (n >= 4 && *(const uint32_t *)p) announce_caps(0);
         break;
-    case MSG_GRAB:
-        { uint32_t t = CLIP_UTF8; send_msg(port, MSG_REQUEST, &t, sizeof(t)); }
+    case MSG_GRAB: {
+        uint32_t t = CLIP_UTF8;
+        send_msg(port, MSG_REQUEST, &t, sizeof(t));
         break;
+    }
     case MSG_REQUEST:
         if (n >= 4 && *(const uint32_t *)p == CLIP_UTF8) send_clipboard(port);
         break;
@@ -121,14 +116,17 @@ static void handle_agent(uint32_t port, const uint8_t *buf, size_t len) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        const char *path = argc > 1 ? argv[1] : "/dev/tty.com.redhat.spice.0";
+        const char *path = argc > 1 ? argv[1] : DEFAULT_PORT;
         fd = open(path, O_RDWR | O_NONBLOCK);
-        if (fd < 0) { perror(path); return 1; }
-        NSLog(@"SPICE clipboard agent on %s", path);
+        if (fd < 0) {
+            fprintf(stderr, "spice-vdagent: cannot open named VirtIO port %s: %s\n", path, strerror(errno));
+            fprintf(stderr, "spice-vdagent: check /dev/virtio-ports and the IOVirtIOSerial log\n");
+            return 1;
+        }
+        NSLog(@"SPICE clipboard agent connected to %s", path);
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         pasteboardCount = (int)[pb changeCount];
         announce_caps(1);
-
         uint8_t input[MAX_FRAME + sizeof(Chunk) + sizeof(Agent)];
         size_t used = 0;
         for (;;) {
