@@ -251,6 +251,21 @@ bool IOVirtIOSerial::publishPort(uint16_t id)
 {
     if (id >= fMaxPorts || !fPorts[id].added) return false;
     VirtIOSerialPort *p = &fPorts[id];
+    if (!gCdevswInstalled) {
+        gCdevsw.d_open = portOpen;
+        gCdevsw.d_close = portClose;
+        gCdevsw.d_read = portRead;
+        gCdevsw.d_write = portWrite;
+        gCdevsw.d_select = portSelect;
+        gCdevsw.d_type = D_TTY;
+        gCdevMajor = cdevsw_add(-1, &gCdevsw);
+        if (gCdevMajor < 0) {
+            IOLog("IOVirtIOSerial: cdevsw registration failed\\n");
+            return false;
+        }
+        gCdevswInstalled = true;
+        fMajor = gCdevMajor;
+    }
     if (!p->devNode) {
         p->devNode = devfs_make_node(makedev(fMajor, id), DEVFS_CHAR, 0, 0, 0660,
             "vport0p%u", (unsigned)id);

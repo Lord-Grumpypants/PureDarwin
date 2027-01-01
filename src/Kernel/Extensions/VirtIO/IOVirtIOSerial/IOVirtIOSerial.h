@@ -60,6 +60,8 @@ private:
     void appendReceived(uint16_t portId, const uint8_t *bytes, size_t length);
     bool publishPort(uint16_t portId);
     void unpublishPort(uint16_t portId);
+public:
+    // Character-device entry points; the cdevsw callbacks dispatch by minor number.
     int readData(uint16_t portId, struct uio *uio, int flags);
     int writeData(uint16_t portId, struct uio *uio);
     void openPort(uint16_t portId);
