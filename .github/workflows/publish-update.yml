@@ -115,8 +115,6 @@ jobs:
           test -x "$RUNNER_TEMP/system-root/bin/neuswc"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
       - name: Package and sign x86_64 update
-        env:
-          PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
         shell: bash
         run: |
           set -euo pipefail
@@ -229,8 +227,6 @@ jobs:
           test -x "$RUNNER_TEMP/system-root/usr/libexec/argon-session"
           echo "path=$RUNNER_TEMP/system-root" >> "$GITHUB_OUTPUT"
       - name: Package and sign ARM64 update
-        env:
-          PD_UPDATE_SKIP_ROOTS: ${{ vars.PD_UPDATE_SKIP_ROOTS }}
         shell: bash
         run: |
           set -euo pipefail
