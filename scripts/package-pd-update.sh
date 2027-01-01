@@ -30,7 +30,8 @@ import sys
 import tarfile
 
 root, output = sys.argv[1:]
-excluded = {"Users", "Library"}
+# Filesystem bookkeeping, user data, and shared mutable state.
+excluded = {"Users", "Library", "lost+found"}
 
 def root_owner(member):
     member.uid = 0
