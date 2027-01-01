@@ -338,6 +338,7 @@ void IOVirtIOSerial::pollControl()
                     sendControl(id, kConsolePortReady, 0);
                     continue;
                 }
+                publishPort((uint16_t)id);
                 IOLog("IOVirtIOSerial: PORT_ADD id=%u\n", id);
                 sendControl(id, kConsolePortReady, 1);
             } else {
