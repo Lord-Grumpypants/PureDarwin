@@ -289,10 +289,14 @@ bool IOVirtIOSerial::publishPort(uint16_t id)
                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') ? c : '_';
         }
         safe[n] = '\0';
-        if (n && devfs_make_link(p->devNode, "%s", safe) != 0)
-            IOLog("IOVirtIOSerial: named link unavailable for port %u (%s)\n", id, safe);
-        else
-            IOLog("IOVirtIOSerial: port %u name=%s device=/dev/vport0p%u\n", id, p->name, id);
+        if (n && !p->nameNode) {
+            p->nameNode = devfs_make_node(makedev(fMajor, id), DEVFS_CHAR, 0, 0, 0660,
+                "%s", safe);
+            if (!p->nameNode)
+                IOLog("IOVirtIOSerial: failed to publish named port %u (%s)\n", id, safe);
+        }
+        if (p->nameNode)
+            IOLog("IOVirtIOSerial: port %u name=%s device=/dev/%s\n", id, p->name, safe);
     } else {
         IOLog("IOVirtIOSerial: published unnamed port %u\n", id);
     }
@@ -302,6 +306,10 @@ bool IOVirtIOSerial::publishPort(uint16_t id)
 void IOVirtIOSerial::unpublishPort(uint16_t id)
 {
     if (id >= kMaxPorts) return;
+    if (fPorts[id].nameNode) {
+        devfs_remove(fPorts[id].nameNode);
+        fPorts[id].nameNode = 0;
+    }
     if (fPorts[id].devNode) {
         devfs_remove(fPorts[id].devNode);
         fPorts[id].devNode = 0;
