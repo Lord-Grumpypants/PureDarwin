@@ -62,6 +62,7 @@ let
     "IONetworkingFamily"
     "IOVirtIOBlock"
     "IOVirtIONet"
+    "IOVirtIOSerial"
     "PDFBSDem"
     "PDWatchdog"
     "PDIOSurface"

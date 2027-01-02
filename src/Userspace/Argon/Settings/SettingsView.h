@@ -18,6 +18,11 @@
     NSMutableArray *_hits;
     id _drag;
     NSString *_message;
+    BOOL _updateRunning;
+    NSString *_updateStatus;
+    double _updateProgress;
+    BOOL _updateHasFileProgress;
+    NSProgressIndicator *_updateProgressIndicator;
     NSArray *_daemons;
     NSArray *_kexts;
     NSMutableArray *_bootArgs;

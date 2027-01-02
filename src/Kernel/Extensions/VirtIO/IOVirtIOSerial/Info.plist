@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>English</string>
+  <key>CFBundleExecutable</key><string>IOVirtIOSerial</string>
+  <key>CFBundleIdentifier</key><string>org.puredarwin.driver.IOVirtIOSerial</string>
+  <key>CFBundleName</key><string>IOVirtIOSerial</string>
+  <key>CFBundlePackageType</key><string>KEXT</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1.0.0</string>
+  <key>IOKitPersonalities</key>
+  <dict>
+    <key>IOVirtIOSerial</key>
+    <dict>
+      <key>CFBundleIdentifier</key><string>org.puredarwin.driver.IOVirtIOSerial</string>
+      <key>IOClass</key><string>IOVirtIOSerial</string>
+      <key>IOPCIPrimaryMatch</key><string>0x10431af4 0x10031af4</string>
+      <key>IOProbeScore</key><integer>5000</integer>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+    </dict>
+  </dict>
+  <key>OSBundleLibraries</key>
+  <dict>
+    <key>com.apple.iokit.IOPCIFamily</key><string>2.9</string>
+    <key>org.puredarwin.iokit.IOVirtIOFamily</key><string>1.0.0</string>
+    <key>com.apple.kpi.iokit</key><string>10.0.0d1</string>
+    <key>com.apple.kpi.libkern</key><string>10.0.0d1</string>
+    <key>com.apple.kpi.mach</key><string>10.0.0d1</string>
+    <key>com.apple.kpi.bsd</key><string>10.0.0d1</string>
+  </dict>
+  <key>OSBundleCompatibleVersion</key><string>1.0.0</string>
+  <key>OSBundleRequired</key><string>Local-Root</string>
+</dict>
+</plist>

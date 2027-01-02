@@ -53,6 +53,7 @@
     "PDDRMDri.kext"
     "IONetworkingFamily.kext"
     "IOVirtIOFamily.kext"
+    "IOVirtIOSerial.kext"
     "IOVirtIOGPU.kext"
     "IOVirtIONet.kext"
     "IOVirtIOBlock.kext"
@@ -64,7 +65,7 @@
     "PDFBSDem.kext"
     "PDFBSDigc.kext"
     "PDFBSDrge.kext"
-    "PDFBSDre.kext"
+    "PDFBSDrre.kext"
     "IO80211Family.kext"
     # links against IO80211Family, so it must come after it
     "PDFBSDrtw89.kext"

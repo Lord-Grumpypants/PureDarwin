@@ -55,6 +55,9 @@ add_subdirectory(VirtIO/IOVirtIOFamily)
 add_subdirectory(VirtIO/IOVirtIOGPU)
 add_subdirectory(VirtIO/IOVirtIONet)
 add_subdirectory(VirtIO/IOVirtIOInput)
+if(PUREDARWIN_ARM64)
+    add_subdirectory(VirtIO/IOVirtIOSerial)
+endif()
 add_subdirectory(VirtIO/IOVirtIOBlock)
 if(PUREDARWIN_ARCH STREQUAL "x86_64")
     add_subdirectory(Platform/PDHyperV)
@@ -190,6 +193,10 @@ if(PUREDARWIN_ARM64)
 endif()
 
 add_custom_target(kexts)
+if(PUREDARWIN_ARM64)
+    add_dependencies(kexts IOVirtIOSerial.kext)
+endif()
+
 add_dependencies(kexts
     IOPCIFamily ApplePIODMA IOStorageFamily IOCDStorageFamily.kext
     IODVDStorageFamily.kext IOBDStorageFamily.kext IONVMEFamily.kext

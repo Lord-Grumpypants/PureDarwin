@@ -92,6 +92,8 @@ in
     extra = [ "src/Libraries/PDSurface/include" ]; arches = all; kc = x86; }
   { name = "IOVirtIONet.kext"; dir = "IOVirtIONet"; headers = [ "IONetworkingFamily" "IOPCIFamily" "IOVirtIOFamily" ];
     arches = all; kc = x86; }
+  { name = "IOVirtIOSerial.kext"; dir = "IOVirtIOSerial"; headers = [ "IOPCIFamily" "IOVirtIOFamily" ];
+    arches = arm; kc = arm; }
   { name = "IOVirtIOBlock.kext"; dir = "IOVirtIOBlock"; headers = [ "IOPCIFamily" "IOStorageFamily" "IOVirtIOFamily" ];
     arches = all; kc = x86; }
   { name = "PDHyperV.kext"; dir = "PDHyperV"; headers = [ "IONetworkingFamily" "IOStorageFamily" ]; arches = x86; kc = x86; }

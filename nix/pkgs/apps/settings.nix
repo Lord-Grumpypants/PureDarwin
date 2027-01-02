@@ -2,7 +2,7 @@
 { stdenv, lib, fetchurl, darwinCrossToolchain, nativeLd, appleSdk, libSystem
 , corefoundation, foundation, libobjc, appkit, onyx2d, coretext, quartzcore
 , coregraphics, applicationservices, coreservices, windowserver, openglFramework, mesa
-, librsvg, iokit, audiotoolbox, carbon, security, python3
+, librsvg, iokit, audiotoolbox, carbon, openssl, security, python3
 , accountsSrc ? ../../../src/Userspace/Argon/loginwindow
 
 , src ? ../../../src/Userspace/Argon/Settings
@@ -73,6 +73,20 @@ stdenv.mkDerivation {
       -Wl,-platform_version,macos,26.5,26.5"
     $cc $helperflags settings-service.c -framework Security -lSystem -o settings-service
     $cc $helperflags pdsettings.c -lSystem -o pdsettings
+    $cc -isysroot "$SDK" -mmacosx-version-min=26.5 -fuse-ld=${nativeLd}/bin/ld -nostdlib \
+      -I${openssl}/include -L${openssl}/lib -L${libSystem}/usr/lib \
+      pd-update-helper.c -lcrypto -lSystem -o pd-update-helper
+    $cc -isysroot "$SDK" -mmacosx-version-min=26.5 -D_DARWIN_C_SOURCE \
+      -fno-stack-protector -O2 -Wall -fobjc-arc -fuse-ld=${nativeLd}/bin/ld -nostdlib \
+      -I${libSystem}/usr/include -I${libobjc}/usr/include -I${corefoundation}/include \
+      -I${foundation}/usr/include -I${appkit}/usr/include \
+      -F${appkit}/System/Library/Frameworks -F${foundation}/System/Library/Frameworks \
+      -L${libSystem}/usr/lib -L${libobjc}/usr/lib -L${corefoundation}/usr/lib \
+      -L${foundation}/usr/lib -L${appkit}/usr/lib \
+      -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-platform_version,macos,26.5,26.5 \
+      spice-vdagent.m -framework AppKit -framework Foundation -lCoreFoundation -lobjc -lSystem \
+      -o spice-vdagent
     # launchd reads only binary Info.plists for root services
     python3 -c 'import plistlib,sys; plistlib.dump(plistlib.load(open(sys.argv[1],"rb")), open(sys.argv[2],"wb"), fmt=plistlib.FMT_BINARY)' \
       pdsettings-service-Info.plist service-Info.bplist
@@ -111,6 +125,8 @@ stdenv.mkDerivation {
     # under /Applications (launchd starts root services only from there), hidden by its dot, only root may own it
     helper="$out/Applications/.PDSettings.app/Contents"
     install -Dm755 pdsettings "$helper/MacOS/pdsettings"
+    install -Dm755 pd-update-helper "$out/usr/libexec/pd-update-helper"
+    install -Dm755 spice-vdagent "$out/usr/libexec/spice-vdagent"
     install -Dm644 pdsettings-Info.plist "$helper/Info.plist"
     install -Dm755 settings-service "$helper/XPCServices/org.puredarwin.settings.system.xpc/Contents/MacOS/org.puredarwin.settings.system"
     install -Dm644 service-Info.bplist "$helper/XPCServices/org.puredarwin.settings.system.xpc/Contents/Info.plist"
