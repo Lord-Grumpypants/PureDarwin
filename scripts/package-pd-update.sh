@@ -21,17 +21,19 @@ OUT=${PD_UPDATE_OUT:-"$PWD/pd-update-release"}
 mkdir -p "$OUT"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pd-update.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
-# Package every top-level system-root entry except user data and shared
-# Library state. Applications is handled specially: include only real .app
-# bundles, preserving their paths and omitting ordinary parent directories.
+# Package system content while excluding user homes and filesystem bookkeeping.
+# Applications is handled specially: include only real .app bundles.
 python3 - "$ROOT" "$TMP/update.tar" <<'PY'
 import os
 import sys
 import tarfile
 
 root, output = sys.argv[1:]
-# Filesystem bookkeeping, user data, and shared mutable state.
-excluded = {"Users", "Library", "lost+found"}
+excluded_roots = {"Users", "Library", "lost+found"}
+excluded_paths = {
+    "private/var/root",
+    "var/root",
+}
 
 def root_owner(member):
     member.uid = 0
@@ -40,16 +42,31 @@ def root_owner(member):
     member.gname = "wheel"
     return member
 
+def add_tree(archive, path, arcname):
+    # Add one filesystem node at a time so excluded descendants are never
+    # opened. Do not follow symlinks: archive them as symlinks instead.
+    archive.add(path, arcname=arcname, recursive=False, filter=root_owner)
+    if not os.path.isdir(path) or os.path.islink(path):
+        return
+
+    with os.scandir(path) as entries:
+        children = sorted(entries, key=lambda entry: entry.name)
+    for child in children:
+        child_arcname = f"{arcname}/{child.name}"
+        if child_arcname in excluded_paths:
+            continue
+        add_tree(archive, child.path, child_arcname)
+
 with tarfile.open(output, "w", format=tarfile.PAX_FORMAT) as archive:
     for name in sorted(os.listdir(root)):
-        if name in excluded:
+        if name in excluded_roots:
             continue
 
         path = os.path.join(root, name)
 
         if name == "Applications":
-            # Preserve the Applications directory, but package only real
-            # .app bundles rather than user-owned parent directories.
+            # Keep the Applications directory but include only actual .app
+            # bundles, omitting ordinary parent directories.
             archive.add(path, arcname=name, recursive=False, filter=root_owner)
             if not os.path.isdir(path) or os.path.islink(path):
                 continue
@@ -60,17 +77,12 @@ with tarfile.open(output, "w", format=tarfile.PAX_FORMAT) as archive:
                     app_path = os.path.join(current, entry)
                     if entry.endswith(".app") and not os.path.islink(app_path):
                         relative = os.path.relpath(app_path, root)
-                        archive.add(
-                            app_path,
-                            arcname=relative,
-                            recursive=True,
-                            filter=root_owner,
-                        )
+                        add_tree(archive, app_path, relative)
                         # Treat each app bundle as an atomic application tree.
                         dirs.remove(entry)
             continue
 
-        archive.add(path, arcname=name, recursive=True, filter=root_owner)
+        add_tree(archive, path, name)
 PY
 xz -T0 -9e -c "$TMP/update.tar" > "$TMP/update.tar.xz"
 if command -v shasum >/dev/null 2>&1; then
